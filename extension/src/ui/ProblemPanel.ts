@@ -11,6 +11,8 @@ export interface ProblemMeta {
   tests: { input: string; output: string }[];
   interactive?: boolean;
   languages?: string[];
+  tags?: string[];
+  rating?: number;
 }
 
 /**

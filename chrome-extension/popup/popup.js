@@ -14,11 +14,116 @@ document.querySelectorAll('.tab').forEach(tab => {
 
 // ── On load ───────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
+  initThemeStudio();
   await loadSettings();
   await checkVSCodeConnection();
   await loadCurrentProblem();
   await loadHistory();
 });
+
+// ── Theme Studio ─────────────────────────────────────────────────────────────
+
+function initThemeStudio() {
+  const api = globalThis.MyCPCTheme;
+  if (!api) return;
+
+  const presetSelect = document.getElementById('themePreset');
+  const presetGrid = document.getElementById('presetGrid');
+  const accentColor = document.getElementById('themeAccent');
+  const accentHex = document.getElementById('themeAccentHex');
+  const accentReset = document.getElementById('themeAccentReset');
+  const focusMode = document.getElementById('focusMode');
+  const savedEl = document.getElementById('themeSaved');
+  const HEX_RE = /^#[0-9a-f]{6}$/i;
+  let savedTimer = null;
+
+  api.PRESET_KEYS.forEach((key) => {
+    const preset = api.PRESETS[key];
+    const option = document.createElement('option');
+    option.value = key;
+    option.textContent = preset.label;
+    presetSelect.appendChild(option);
+
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'preset-card';
+    card.dataset.preset = key;
+    card.innerHTML = `<span class="preset-swatch" style="background:linear-gradient(135deg, ${preset.bg} 55%, ${preset.accent} 55%)"></span><span>${esc(preset.label)}</span>`;
+    card.addEventListener('click', () => choosePreset(key));
+    presetGrid.appendChild(card);
+  });
+
+  function showSaved() {
+    if (!savedEl) return;
+    savedEl.textContent = 'Saved to Chrome sync ✓';
+    if (savedTimer) clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => { savedEl.textContent = ''; }, 1800);
+  }
+
+  function syncControls() {
+    const cfg = api.get();
+    const palette = api.resolve(cfg);
+    presetSelect.value = cfg.preset;
+    accentColor.value = palette.accent;
+    accentHex.value = palette.accent;
+    focusMode.checked = cfg.focusMode;
+    presetGrid.querySelectorAll('.preset-card').forEach((card) => {
+      card.classList.toggle('active', card.dataset.preset === cfg.preset);
+    });
+  }
+
+  function choosePreset(preset) {
+    api.save({ preset, accent: '' });
+    showSaved();
+  }
+
+  presetSelect.addEventListener('change', () => choosePreset(presetSelect.value));
+
+  accentColor.addEventListener('input', () => {
+    const value = accentColor.value.toLowerCase();
+    accentHex.value = value;
+    api.preview({ accent: value });
+  });
+  accentColor.addEventListener('change', () => {
+    api.save({ accent: accentColor.value.toLowerCase() });
+    showSaved();
+  });
+
+  accentHex.addEventListener('input', () => {
+    let value = accentHex.value.trim();
+    if (value && !value.startsWith('#')) value = `#${value}`;
+    if (HEX_RE.test(value)) {
+      accentColor.value = value;
+      api.preview({ accent: value });
+    }
+  });
+  accentHex.addEventListener('change', () => {
+    let value = accentHex.value.trim();
+    if (value && !value.startsWith('#')) value = `#${value}`;
+    if (!HEX_RE.test(value)) {
+      syncControls();
+      return;
+    }
+    accentHex.value = value;
+    accentColor.value = value;
+    api.save({ accent: value });
+    showSaved();
+  });
+
+  accentReset.addEventListener('click', () => {
+    api.save({ accent: '' });
+    syncControls();
+    showSaved();
+  });
+
+  focusMode.addEventListener('change', () => {
+    api.save({ focusMode: focusMode.checked });
+    showSaved();
+  });
+
+  api.onChange(syncControls);
+  api.load().then(syncControls);
+}
 
 // ── Settings ──────────────────────────────────────────────────────────────────
 
@@ -105,19 +210,20 @@ async function loadCurrentProblem() {
       ${intel ? `
       <div class="intel-grid">
         <div class="intel-card">
-          <div class="intel-val val-cf">${intel.cfDifficulty || '?'}</div>
+          <div class="intel-val val-cf">${intel.cfDifficulty ?? '—'}</div>
           <div class="intel-lbl">CF Rating</div>
         </div>
         <div class="intel-card">
-          <div class="intel-val val-you">${intel.yourDifficulty || '?'}</div>
+          <div class="intel-val val-you">${intel.yourDifficulty ?? '—'}</div>
           <div class="intel-lbl">For You</div>
         </div>
         <div class="intel-card">
-          <div class="intel-val val-time">~${intel.predictedMinutes || '?'}m</div>
+          <div class="intel-val val-time">${intel.predictedMinutes != null ? `~${intel.predictedMinutes}m` : '—'}</div>
           <div class="intel-lbl">Est. Time</div>
         </div>
       </div>
       ${intel.topTags?.length ? `<div class="tags">${intel.topTags.map(t => `<span class="tag">${esc(t)}</span>`).join('')}</div>` : ''}
+      ${intel.predictedMinutes == null ? `<div style="font-size:10px;color:#94a3b8;margin-bottom:8px;">No personal time estimate yet — complete a tracked session.</div>` : ''}
       ` : `<div style="font-size:10px;color:#64748b;margin-bottom:8px;">Set your CF handle in Settings to see personal predictions.</div>`}
       <button class="send-btn" id="sendBtn">
         <span>▶</span> Send to VS Code
@@ -152,13 +258,19 @@ async function fetchIntel(problem) {
     const data = await chrome.storage.local.get(['cfHandle', 'backendUrl']);
     if (!data.cfHandle) return null;
     const backend = data.backendUrl || globalThis.APP_CONFIG.backendUrl;
-    const res = await fetch(`${backend}/api/dna/problem-intel`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cfHandle: data.cfHandle, contestId: problem.contestId, problemIndex: problem.problemIndex, timeLimit: problem.timeLimit }),
-      signal: AbortSignal.timeout(3000)
+    const params = new URLSearchParams({
+      cfHandle: data.cfHandle,
+      contestId: problem.contestId ?? '',
+      problemIndex: problem.problemIndex ?? '',
+      timeLimit: problem.timeLimit ?? '',
+      judge: problem.judge || 'Codeforces'
     });
-    return res.ok ? await res.json() : null;
+    const res = await fetch(`${backend}/api/dna/problem-intel?${params.toString()}`, {
+      signal: AbortSignal.timeout(4000)
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    return json && json.success !== false && !json.error ? json : null;
   } catch { return null; }
 }
 
@@ -177,9 +289,10 @@ async function loadHistory() {
     const area = document.getElementById('history-area');
     area.innerHTML = json.history.map(h => {
       const mins = Math.round((h.total_time_sec || 0) / 60);
-      const v = h.verdict || 'AC';
+      const v = h.verdict || 'UNKNOWN';
+      const isAC = v === 'AC' || v === 'OK';
       return `<div class="history-item">
-        <span class="hist-verdict ${v === 'AC' ? 'hist-v-ac' : 'hist-v-wa'}">${v === 'AC' ? '✅' : '❌'}</span>
+        <span class="hist-verdict ${isAC ? 'hist-v-ac' : 'hist-v-wa'}">${isAC ? '✅' : '❌'}</span>
         <span class="hist-name">${esc(h.problem_name || '')}</span>
         <span class="hist-time">${mins}m</span>
       </div>`;

@@ -14,6 +14,7 @@ let cfHandle       = '';
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
+  initThemeStudio();
   // Load stored settings
   const stored = await chrome.storage.local.get(['cfHandle', 'backendUrl', 'tagVisibility', 'currentProblem', 'contestStatus']);
   cfHandle   = stored.cfHandle  || '';
@@ -69,6 +70,75 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
 });
 
+// ── Theme Studio ─────────────────────────────────────────────────────────────
+function initThemeStudio() {
+  const api = globalThis.MyCPCTheme;
+  if (!api) return;
+
+  const presetSelect = document.getElementById('sbThemePreset');
+  const accentColor = document.getElementById('sbThemeAccent');
+  const accentReset = document.getElementById('sbThemeReset');
+  const focusMode = document.getElementById('sbFocusMode');
+  const savedEl = document.getElementById('sbThemeSaved');
+  const toggleBtn = document.getElementById('themeToggle');
+  const controls = document.getElementById('theme-controls');
+  let savedTimer = null;
+
+  api.PRESET_KEYS.forEach((key) => {
+    const option = document.createElement('option');
+    option.value = key;
+    option.textContent = api.PRESETS[key].label;
+    presetSelect.appendChild(option);
+  });
+
+  function showSaved() {
+    if (!savedEl) return;
+    savedEl.textContent = 'Saved ✓';
+    if (savedTimer) clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => { savedEl.textContent = ''; }, 1600);
+  }
+
+  function syncControls() {
+    const cfg = api.get();
+    const palette = api.resolve(cfg);
+    presetSelect.value = cfg.preset;
+    accentColor.value = palette.accent;
+    focusMode.checked = cfg.focusMode;
+  }
+
+  function choosePreset(preset) {
+    api.save({ preset, accent: '' });
+    showSaved();
+  }
+
+  presetSelect.addEventListener('change', () => choosePreset(presetSelect.value));
+
+  accentColor.addEventListener('input', () => {
+    api.preview({ accent: accentColor.value.toLowerCase() });
+  });
+  accentColor.addEventListener('change', () => {
+    api.save({ accent: accentColor.value.toLowerCase() });
+    showSaved();
+  });
+  accentReset.addEventListener('click', () => {
+    api.save({ accent: '' });
+    syncControls();
+    showSaved();
+  });
+  focusMode.addEventListener('change', () => {
+    api.save({ focusMode: focusMode.checked });
+    showSaved();
+  });
+  toggleBtn.addEventListener('click', () => {
+    const hidden = controls.style.display === 'none';
+    controls.style.display = hidden ? 'flex' : 'none';
+    toggleBtn.textContent = hidden ? 'Hide' : 'Show';
+  });
+
+  api.onChange(syncControls);
+  api.load().then(syncControls);
+}
+
 // ── Show Problem Panel ────────────────────────────────────────────────────────
 function showProblem(payload) {
   document.getElementById('no-problem').style.display = 'none';
@@ -96,30 +166,43 @@ function showProblem(payload) {
 }
 
 // ── Fetch Intel from Backend ──────────────────────────────────────────────────
+function setIntelStatus(message) {
+  const el = document.getElementById('intel-status');
+  if (!el) return;
+  if (!message) {
+    el.style.display = 'none';
+    el.textContent = '';
+    return;
+  }
+  el.textContent = message;
+  el.style.display = 'block';
+}
+
 async function fetchAndRenderIntel(payload) {
   if (!cfHandle) {
-    document.getElementById('cf-diff').textContent   = '?';
-    document.getElementById('your-diff').textContent = '?';
-    document.getElementById('pred-time').textContent = '?';
+    document.getElementById('cf-diff').textContent   = '—';
+    document.getElementById('your-diff').textContent = '—';
+    document.getElementById('pred-time').textContent = '—';
+    setIntelStatus('Set your Codeforces handle in the extension popup to see personal intelligence.');
     return;
   }
 
+  setIntelStatus('');
   try {
-    const res = await fetch(`${backendUrl}/api/dna/problem-intel`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        cfHandle,
-        contestId:    payload.contestId,
-        problemIndex: payload.problemIndex,
-        timeLimit:    payload.timeLimit,
-        judge:        payload.judge
-      }),
+    const params = new URLSearchParams({
+      cfHandle,
+      contestId:    payload.contestId ?? '',
+      problemIndex: payload.problemIndex ?? '',
+      timeLimit:    payload.timeLimit ?? '',
+      judge:        payload.judge || 'Codeforces'
+    });
+    const res = await fetch(`${backendUrl}/api/dna/problem-intel?${params.toString()}`, {
       signal: AbortSignal.timeout(5000)
     });
 
-    if (!res.ok) throw new Error('Backend error');
+    if (!res.ok) throw new Error(`Backend HTTP ${res.status}`);
     const intel = await res.json();
+    if (!intel || intel.success === false || intel.error) throw new Error(intel?.error || 'Backend error');
     currentIntel = intel;
 
     document.getElementById('statusDot').className = 'status-dot online';
@@ -131,21 +214,25 @@ async function fetchAndRenderIntel(payload) {
     if (intel.gmBenchmarkMinutes) {
       document.getElementById('gm-text').textContent = `GM benchmarks this in ~${intel.gmBenchmarkMinutes}m`;
       document.getElementById('gm-bench').style.display = 'flex';
+    } else {
+      document.getElementById('gm-bench').style.display = 'none';
     }
-
+    if (intel.cfDifficulty && intel.predictionBasis === 'insufficient_data') {
+      setIntelStatus('No personal time estimate yet — complete a tracked session to calibrate predictions.');
+    }
   } catch (e) {
     document.getElementById('statusDot').className = 'status-dot error';
-    document.getElementById('cf-diff').textContent   = '?';
-    document.getElementById('your-diff').textContent = '?';
-    document.getElementById('pred-time').textContent = '?';
-    // Try to at least show tags from the page if no backend
+    document.getElementById('cf-diff').textContent   = '—';
+    document.getElementById('your-diff').textContent = '—';
+    document.getElementById('pred-time').textContent = '—';
+    setIntelStatus(`Backend offline at ${backendUrl} — start it with npm run dev, then refresh this page.`);
   }
 }
 
 function renderIntelCards(intel) {
-  document.getElementById('cf-diff').textContent   = intel.cfDifficulty   || '?';
-  document.getElementById('your-diff').textContent = intel.yourDifficulty || '?';
-  document.getElementById('pred-time').textContent = intel.predictedMinutes ? `~${intel.predictedMinutes}m` : '?';
+  document.getElementById('cf-diff').textContent   = intel.cfDifficulty ?? '—';
+  document.getElementById('your-diff').textContent = intel.yourDifficulty ?? '—';
+  document.getElementById('pred-time').textContent = intel.predictedMinutes != null ? `~${intel.predictedMinutes}m` : '—';
 }
 
 // ── Tag Advisor ───────────────────────────────────────────────────────────────
@@ -380,6 +467,13 @@ chrome.storage.onChanged.addListener((changes) => {
   if (changes.contestStatus?.newValue?.isLive) {
     renderContestPanel(changes.contestStatus.newValue);
   }
-  if (changes.cfHandle) cfHandle = changes.cfHandle.newValue || '';
-  if (changes.backendUrl) backendUrl = changes.backendUrl.newValue || globalThis.APP_CONFIG.backendUrl;
+  if (changes.cfHandle) {
+    cfHandle = changes.cfHandle.newValue || '';
+    if (cfHandle) fetchDNABar();
+    if (currentProblem) fetchAndRenderIntel(currentProblem);
+  }
+  if (changes.backendUrl) {
+    backendUrl = changes.backendUrl.newValue || globalThis.APP_CONFIG.backendUrl;
+    if (currentProblem) fetchAndRenderIntel(currentProblem);
+  }
 });

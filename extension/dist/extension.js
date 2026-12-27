@@ -38,11 +38,14 @@ const ProblemPanel_1 = require("./ui/ProblemPanel");
 const DNALivePanel_1 = require("./ui/DNALivePanel");
 const HistoryPanel_1 = require("./ui/HistoryPanel");
 const ReportPanel_1 = require("./ui/ReportPanel");
+const BugPatternTracker_1 = require("./analysis/BugPatternTracker");
 const MultiLangRunner_1 = require("./runner/MultiLangRunner");
 const StressTest_1 = require("./runner/StressTest");
 const CFSubmitter_1 = require("./submit/CFSubmitter");
 const SessionAnalyzer_1 = require("./analysis/SessionAnalyzer");
+const TelemetryExtractor_1 = require("./analysis/TelemetryExtractor");
 const ReportGenerator_1 = require("./analysis/ReportGenerator");
+const env_1 = require("./env");
 // ── Servers ───────────────────────────────────────────────────────────────────
 let ccServer = null; // Competitive Companion listener
 // ── Status Bar ────────────────────────────────────────────────────────────────
@@ -60,6 +63,15 @@ let snapshotInterval = null;
 let timerInterval = null;
 let debounceTimer = null;
 let stressSignal = { aborted: false };
+// ── Progressive Hint State ────────────────────────────────────────────────────
+let hintsOffered = 0; // how many hints offered this session
+// ── Contest Mode State ───────────────────────────────────────────────────────
+let contestModeActive = false;
+let contestEndTime = null;
+let contestStatusBar = null;
+let contestTimerInterval = null;
+// ── Bug Pattern Tracker ───────────────────────────────────────────────────────
+let bugTracker = null;
 // ── Panel References ──────────────────────────────────────────────────────────
 let testViewProvider;
 let problemPanelProvider;
@@ -78,6 +90,82 @@ function ensureMycpcDir() {
     if (d && !fs.existsSync(d))
         fs.mkdirSync(d, { recursive: true });
     return d;
+}
+function sessionsDir() {
+    const d = mycpcDir();
+    return d ? path.join(d, 'sessions') : null;
+}
+function ensureSessionsDir() {
+    const d = sessionsDir();
+    if (d && !fs.existsSync(d))
+        fs.mkdirSync(d, { recursive: true });
+    return d;
+}
+function postJsonWithTimeout(urlStr, body, timeoutMs = 2500) {
+    return new Promise((resolve, reject) => {
+        const url = new URL(urlStr);
+        const isHttps = url.protocol === 'https:';
+        const client = isHttps ? https : http;
+        const req = client.request({
+            hostname: url.hostname,
+            port: url.port || (isHttps ? 443 : 80),
+            path: url.pathname + url.search,
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(body)
+            }
+        }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode || 0));
+        });
+        req.on('error', reject);
+        req.setTimeout(timeoutMs, () => req.destroy(new Error('Telemetry ingest timed out')));
+        req.write(body);
+        req.end();
+    });
+}
+async function ingestTelemetryBundle(bundle) {
+    try {
+        const status = await postJsonWithTimeout(`${(0, env_1.getBackendUrl)()}/api/harness/ingest`, JSON.stringify(bundle));
+        if (status < 200 || status >= 300) {
+            console.warn('[myCPC] Telemetry ingest returned HTTP', status);
+        }
+    }
+    catch (e) {
+        console.warn('[myCPC] Telemetry ingest unavailable:', e?.message || e);
+    }
+}
+function finalizeSessionTelemetry(reason, opts = {}) {
+    if (!activeProblem || !activeProblemConfig)
+        return null;
+    const cfHandle = vscode.workspace.getConfiguration('mycpc').get('cfHandle') || 'unknown';
+    const configuredLang = vscode.workspace.getConfiguration('mycpc').get('language') || 'cpp';
+    const language = opts.language || (activeSourceFile ? MultiLangRunner_1.MultiLangRunner.detectLanguage(activeSourceFile) : configuredLang);
+    const bundle = TelemetryExtractor_1.TelemetryExtractor.extract({
+        problemName: activeProblem,
+        problemConfig: activeProblemConfig,
+        events: sessionEvents,
+        snapshots: codeSnapshots,
+        cfHandle,
+        language,
+        finalVerdict: opts.verdict,
+        endedAt: Date.now()
+    });
+    const dir = ensureSessionsDir();
+    if (dir) {
+        try {
+            const file = path.join(dir, `${TelemetryExtractor_1.TelemetryExtractor.safeProblemId(bundle.problem_id)}.json`);
+            fs.writeFileSync(file, JSON.stringify(bundle, null, 2));
+        }
+        catch (e) {
+            console.error('[myCPC] Failed to write telemetry bundle:', e);
+        }
+    }
+    if (!opts.skipIngest) {
+        void ingestTelemetryBundle(bundle);
+    }
+    return bundle;
 }
 function getCppTemplate(problemPayload) {
     const tplPath = vscode.workspace.getConfiguration('mycpc').get('templatePath');
@@ -106,6 +194,7 @@ function startSession(problemName, config, workspacePath) {
     codeSnapshots = [];
     lastEditTimestamps = [];
     const dir = ensureMycpcDir();
+    ensureSessionsDir();
     activeSessionFile = path.join(dir, `session_${problemName}.json`);
     fs.writeFileSync(activeSessionFile, JSON.stringify([]));
     // Determine active source file
@@ -165,9 +254,12 @@ function startSession(problemName, config, workspacePath) {
         }))
     });
 }
-function stopSession() {
+function stopSession(opts = {}) {
     if (!activeProblem)
         return;
+    if (!opts.skipFinalize) {
+        finalizeSessionTelemetry('session_stop');
+    }
     flushChanges();
     if (snapshotInterval) {
         clearInterval(snapshotInterval);
@@ -212,7 +304,7 @@ function flushChanges() {
     }
 }
 // ── DNA Analysis Trigger ──────────────────────────────────────────────────────
-async function triggerAnalysis(context) {
+async function triggerAnalysis(context, reason = 'manual', explicitVerdict) {
     if (!activeProblem || !activeProblemConfig) {
         vscode.window.showWarningMessage('myCPC: No active session to analyze.');
         return;
@@ -220,9 +312,10 @@ async function triggerAnalysis(context) {
     const cfHandle = vscode.workspace.getConfiguration('mycpc').get('cfHandle') || 'unknown';
     const editor = vscode.window.activeTextEditor;
     const finalCode = editor ? editor.document.getText() : '';
-    sessionEvents.push({ timestamp: Date.now(), event: 'test_result', verdict: 'AC' });
     flushChanges();
+    const telemetry = finalizeSessionTelemetry(reason === 'ac' ? 'local_ac' : 'manual_analyze', { verdict: explicitVerdict ?? (reason === 'ac' ? 'AC' : undefined) });
     const summary = SessionAnalyzer_1.SessionAnalyzer.buildSummary(activeProblem, activeProblemConfig, sessionEvents, codeSnapshots, finalCode);
+    summary.telemetry = telemetry;
     statusBarItem.text = `$(loading~spin) myCPC: Analyzing DNA...`;
     const reportPanel = ReportPanel_1.ReportPanel.createOrShow(context.extensionUri);
     reportPanel.showLoading(activeProblem);
@@ -254,7 +347,7 @@ async function triggerAnalysis(context) {
         reportPanel.showError(`Backend unreachable: ${e.message}`);
         statusBarItem.text = `$(error) myCPC: Backend Offline`;
     }
-    stopSession();
+    stopSession({ skipFinalize: true });
 }
 // ── Test Running ──────────────────────────────────────────────────────────────
 async function runAllTests(context) {
@@ -321,8 +414,13 @@ async function runAllTests(context) {
     // Check all AC
     const allAC = results.length > 0 && results.every(r => r.status === 'AC');
     const autoAnalyze = vscode.workspace.getConfiguration('mycpc').get('autoAnalyzeOnAC') ?? true;
-    if (allAC && autoAnalyze) {
-        await triggerAnalysis(context);
+    if (allAC) {
+        if (autoAnalyze) {
+            await triggerAnalysis(context, 'ac', 'AC');
+        }
+        else {
+            finalizeSessionTelemetry('local_ac', { verdict: 'AC' });
+        }
     }
 }
 // ── History Loader ────────────────────────────────────────────────────────────
@@ -330,7 +428,7 @@ async function loadHistory() {
     const cfHandle = vscode.workspace.getConfiguration('mycpc').get('cfHandle') || '';
     if (!cfHandle)
         return;
-    const backendUrl = vscode.workspace.getConfiguration('mycpc').get('backendUrl') || 'http://localhost:3002';
+    const backendUrl = (0, env_1.getBackendUrl)();
     historyPanelProvider.setLoading(true);
     try {
         const data = await new Promise((resolve, reject) => {
@@ -427,7 +525,7 @@ function activate(context) {
         ['mycpc.submitCF', () => submitToCF()],
         ['mycpc.openSettings', () => vscode.commands.executeCommand('workbench.action.openSettings', 'mycpc')],
         ['mycpc.openDashboard', () => {
-                const url = (vscode.workspace.getConfiguration('mycpc').get('backendUrl') || 'http://localhost:3002').replace(':3002', ':5173') + '/dna';
+                const url = (0, env_1.getBackendUrl)().replace(':3002', ':5173') + '/dna';
                 vscode.env.openExternal(vscode.Uri.parse(url));
             }],
         ['mycpc.setLanguage', async () => {
@@ -455,10 +553,29 @@ function activate(context) {
         ['mycpc.importFromUrl', () => importTestsFromUrl()],
         // ── Problem statement viewer ───────────────────────────────────────────
         ['mycpc.viewProblemStatement', () => viewProblemStatement(context)],
+        // ── Progressive Hint System ────────────────────────────────────────────
+        ['mycpc.getHint', () => offerProgressiveHint(context)],
+        // ── Contest Mode ───────────────────────────────────────────────────────
+        ['mycpc.startContestMode', () => startContestMode()],
+        ['mycpc.stopContestMode', () => stopContestMode()],
+        // ── Bug Pattern Tracker ───────────────────────────────────────────────
+        ['mycpc.showBugPatterns', () => showBugPatterns()],
     ];
     cmds.forEach(([id, fn]) => context.subscriptions.push(vscode.commands.registerCommand(id, fn)));
     // ── Load initial history ──────────────────────────────────────────────────
     loadHistory();
+    // ── Initialize Bug Pattern Tracker ───────────────────────────────────────
+    const cfHandle = vscode.workspace.getConfiguration('mycpc').get('cfHandle') || '';
+    const backendUrl = (0, env_1.getBackendUrl)();
+    bugTracker = new BugPatternTracker_1.BugPatternTracker();
+    if (cfHandle) {
+        bugTracker.init(cfHandle, backendUrl);
+    }
+    // Analyze documents as they open/change
+    context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(doc => bugTracker?.analyzeDocument(doc)), vscode.workspace.onDidSaveTextDocument(doc => bugTracker?.analyzeDocument(doc)));
+    // Analyze currently open editors
+    vscode.window.visibleTextEditors.forEach(e => bugTracker?.analyzeDocument(e.document));
+    context.subscriptions.push(bugTracker);
     // ── Start Competitive Companion Listener ──────────────────────────────────
     startCCServer(context);
 }
@@ -796,6 +913,15 @@ async function submitToCF() {
     }
     const verdictText = result.verdict || 'Unknown';
     const isAC = verdictText === 'Accepted';
+    sessionEvents.push({
+        timestamp: Date.now(),
+        event: 'submit',
+        verdict: verdictText,
+        submission_id: result.submissionId
+    });
+    if (isAC && activeProblem) {
+        finalizeSessionTelemetry('cf_ac', { verdict: 'AC' });
+    }
     statusBarItem.text = isAC ? `$(check) myCPC: Accepted ✓` : `$(warning) myCPC: ${verdictText}`;
     problemPanelProvider.setSubmitStatus(isAC ? `Passed ${result.passedTests} tests` : `Failed on test ${(result.passedTests || 0) + 1}`, verdictText);
     vscode.window.showInformationMessage(`myCPC CF Submit: ${verdictText}` + (result.submissionId ? ` (#${result.submissionId})` : ''));
@@ -883,22 +1009,199 @@ function startCCServer(context) {
     ccServer = http.createServer(app);
     ccServer.on('error', (e) => {
         if (e.code === 'EADDRINUSE') {
-            vscode.window.showWarningMessage('myCPC: Port 10043 in use. Is another CPH instance running?');
+            vscode.window.showWarningMessage(`myCPC: Port ${(0, env_1.getListenerPort)()} in use. Is another CPH instance running?`);
         }
     });
-    ccServer.listen(10043, '127.0.0.1', () => {
-        console.log('[myCPC] Competitive Companion listener ready on port 10043');
+    ccServer.listen((0, env_1.getListenerPort)(), '127.0.0.1', () => {
+        console.log(`[myCPC] Competitive Companion listener ready on port ${(0, env_1.getListenerPort)()}`);
     });
 }
 // ── Deactivate ────────────────────────────────────────────────────────────────
 function deactivate() {
+    if (activeProblem) {
+        finalizeSessionTelemetry('deactivate');
+    }
     flushChanges();
     if (snapshotInterval)
         clearInterval(snapshotInterval);
     if (timerInterval)
         clearInterval(timerInterval);
+    if (contestTimerInterval)
+        clearInterval(contestTimerInterval);
     if (ccServer)
         ccServer.close();
+    bugTracker?.dispose();
 }
 exports.deactivate = deactivate;
+// ── Progressive Hint System ───────────────────────────────────────────────────
+async function offerProgressiveHint(context) {
+    if (!activeProblem || !activeProblemConfig) {
+        vscode.window.showInformationMessage('myCPC: Start a problem session first to get hints.');
+        return;
+    }
+    const elapsed = Math.round((Date.now() - sessionStartedAt) / 60000);
+    const hintLevel = Math.min(hintsOffered + 1, 3);
+    const hintDescriptions = [
+        'Subtle nudge (data structure / invariant)',
+        'Points at the algorithmic bottleneck',
+        'Names the exact technique gap'
+    ];
+    const action = await vscode.window.showInformationMessage(`🧬 myCPC: You've been on "${activeProblem}" for ${elapsed} min. Want a Hint ${hintLevel}/3?`, `Get Hint ${hintLevel}/3`, `Skip`, `Give Up (Full Approach)`);
+    if (action === `Skip`)
+        return;
+    if (action === `Give Up (Full Approach)`) {
+        // Log as editorial_used
+        sessionEvents.push({ timestamp: Date.now(), event: 'editorial_used', hintLevel: 4 });
+        const cfHandle = vscode.workspace.getConfiguration('mycpc').get('cfHandle') || '';
+        const problemUrl = `https://codeforces.com/contest/${activeProblemConfig.contestId}/problem/${activeProblemConfig.problemIndex}`;
+        vscode.env.openExternal(vscode.Uri.parse(`https://codeforces.com/blog/search?query=${encodeURIComponent(activeProblem)}`));
+        return;
+    }
+    // Get hint from backend
+    const cfHandle = vscode.workspace.getConfiguration('mycpc').get('cfHandle') || '';
+    const backendUrl = (0, env_1.getBackendUrl)();
+    const nvidiaKey = vscode.workspace.getConfiguration('mycpc').get('nvidiaApiKey') || '';
+    const editor = vscode.window.activeTextEditor;
+    const userCode = editor?.document.getText() || '';
+    sessionEvents.push({ timestamp: Date.now(), event: 'hint_requested', hintLevel });
+    hintsOffered++;
+    if (!nvidiaKey) {
+        // Offer built-in hints without LLM
+        const builtInHints = [
+            `Hint 1: Think about what invariant holds throughout your algorithm.`,
+            `Hint 2: Consider the time complexity — can you reduce from O(n²) with a smarter data structure?`,
+            `Hint 3: This looks like a ${activeProblemConfig.tags?.[0] || 'greedy/DP'} problem. Focus on the optimal substructure.`
+        ];
+        vscode.window.showInformationMessage(`💡 myCPC Hint ${hintLevel}/3: ${builtInHints[hintLevel - 1]}`, 'Got it');
+        return;
+    }
+    // Fetch AI hint
+    try {
+        const body = JSON.stringify({
+            problemStatement: `${activeProblem} (CF problem)`,
+            userCode,
+            hintLevel,
+            prevHints: [],
+            nvidiaKey
+        });
+        const res = await fetch(`${backendUrl}/api/coach/hint`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body
+        });
+        if (res.ok) {
+            const data = await res.json();
+            if (data.hint) {
+                vscode.window.showInformationMessage(`💡 myCPC Hint ${hintLevel}/3: ${data.hint}`, 'Got it', 'Another Hint').then(a => {
+                    if (a === 'Another Hint' && hintsOffered < 3)
+                        offerProgressiveHint(context);
+                });
+                return;
+            }
+        }
+    }
+    catch { /* LLM offline */ }
+    vscode.window.showInformationMessage(`myCPC: Could not fetch hint (backend offline). Set your Nvidia key in settings.`);
+}
+// ── Contest Mode ─────────────────────────────────────────────────────────────
+async function startContestMode() {
+    const input = await vscode.window.showInputBox({
+        prompt: 'Enter contest end time (minutes from now, or HH:MM format)',
+        placeHolder: '120 (for 2 hours) or 14:30 (for specific time)'
+    });
+    if (!input)
+        return;
+    let endTime;
+    if (input.includes(':')) {
+        // HH:MM format
+        const [h, m] = input.split(':').map(Number);
+        const now = new Date();
+        const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m, 0);
+        if (end <= now)
+            end.setDate(end.getDate() + 1); // tomorrow
+        endTime = end.getTime();
+    }
+    else {
+        const minutes = parseInt(input);
+        if (isNaN(minutes) || minutes <= 0) {
+            vscode.window.showErrorMessage('myCPC: Invalid duration.');
+            return;
+        }
+        endTime = Date.now() + minutes * 60 * 1000;
+    }
+    contestModeActive = true;
+    contestEndTime = endTime;
+    // Create contest status bar item
+    if (!contestStatusBar) {
+        contestStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+        contestStatusBar.command = 'mycpc.stopContestMode';
+        contestStatusBar.tooltip = 'myCPC Contest Mode — click to stop';
+    }
+    contestStatusBar.show();
+    // Start countdown
+    if (contestTimerInterval)
+        clearInterval(contestTimerInterval);
+    const tick = () => {
+        if (!contestEndTime || !contestStatusBar)
+            return;
+        const remaining = contestEndTime - Date.now();
+        if (remaining <= 0) {
+            contestStatusBar.text = `$(clock) 🏆 Contest Over!`;
+            contestStatusBar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+            clearInterval(contestTimerInterval);
+            vscode.window.showInformationMessage('myCPC: Contest time is up! Good luck with final submissions.', 'Stop Contest Mode')
+                .then(a => { if (a)
+                stopContestMode(); });
+            return;
+        }
+        const h = Math.floor(remaining / 3600000);
+        const m = Math.floor((remaining % 3600000) / 60000);
+        const s = Math.floor((remaining % 60000) / 1000);
+        const timeStr = h > 0 ? `${h}:${pad2(m)}:${pad2(s)}` : `${m}:${pad2(s)}`;
+        const icon = remaining < 900000 ? '$(warning)' : '$(clock)';
+        contestStatusBar.text = `${icon} 🏆 ${timeStr}`;
+        contestStatusBar.backgroundColor = remaining < 900000
+            ? new vscode.ThemeColor('statusBarItem.errorBackground')
+            : remaining < 1800000
+                ? new vscode.ThemeColor('statusBarItem.warningBackground')
+                : undefined;
+    };
+    tick();
+    contestTimerInterval = setInterval(tick, 1000);
+    vscode.window.showInformationMessage(`🏆 myCPC Contest Mode started! Timer running in status bar.`);
+}
+function stopContestMode() {
+    contestModeActive = false;
+    contestEndTime = null;
+    if (contestTimerInterval) {
+        clearInterval(contestTimerInterval);
+        contestTimerInterval = null;
+    }
+    if (contestStatusBar) {
+        contestStatusBar.hide();
+    }
+    vscode.window.showInformationMessage('myCPC: Contest mode stopped.');
+}
+function pad2(n) { return String(n).padStart(2, '0'); }
+// ── Bug Pattern Display ───────────────────────────────────────────────────────
+async function showBugPatterns() {
+    if (!bugTracker) {
+        vscode.window.showInformationMessage('myCPC: Bug tracker not initialized. Set your CF handle in settings.');
+        return;
+    }
+    const patterns = bugTracker.getPatterns();
+    if (patterns.length === 0) {
+        vscode.window.showInformationMessage('myCPC: No recurring bug patterns detected yet. Solve at least 5 problems with myCPC tracking.');
+        return;
+    }
+    const items = patterns.map(p => ({
+        label: `⚠ ${p.pattern.replace(/_/g, ' ').toUpperCase()}`,
+        description: `Seen in ${p.frequency} sessions`,
+        detail: p.suggestion
+    }));
+    await vscode.window.showQuickPick(items, {
+        title: '🧬 myCPC — Your Recurring Bug Patterns',
+        placeHolder: 'These are patterns detected from your DNA session history'
+    });
+}
 //# sourceMappingURL=extension.js.map

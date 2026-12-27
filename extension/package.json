@@ -2,8 +2,9 @@
   "name": "mycpc",
   "displayName": "myCPC — CP Environment & DNA Coach",
   "description": "A complete competitive programming environment: problem fetching, multi-language judge, stress testing, CF auto-submit, and an AI coach that builds your Coder DNA profile.",
-  "version": "3.0.0",
+  "version": "0.1.0",
   "publisher": "mycpc",
+  "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.74.0"
   },

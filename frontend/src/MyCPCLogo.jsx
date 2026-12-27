@@ -1,5 +1,3 @@
-import React from 'react';
-
 /**
  * MyCPC Official Logo — Uses the actual brand PNG images
  * 

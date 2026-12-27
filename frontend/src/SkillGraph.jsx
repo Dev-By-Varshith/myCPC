@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, ResponsiveContainer } from 'recharts';
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3002';
@@ -10,9 +10,6 @@ const SkillGraph = ({ cfHandle }) => {
 
     useEffect(() => {
         if (!cfHandle) return;
-        setLoading(true);
-        setError(null);
-        
         fetch(`${BACKEND}/api/user/skills/${encodeURIComponent(cfHandle)}`)
             .then(res => res.json())
             .then(result => {
@@ -53,8 +50,8 @@ const SkillGraph = ({ cfHandle }) => {
             <div style={{ flex: 1, minHeight: '300px' }}>
                 <ResponsiveContainer width="100%" height="100%">
                     <RadarChart cx="50%" cy="50%" outerRadius="80%" data={data}>
-                        <PolarGrid stroke="rgba(255,255,255,0.1)" />
-                        <PolarAngleAxis dataKey="topic" tick={{ fill: 'rgba(255,255,255,0.7)', fontSize: 12 }} />
+                        <PolarGrid stroke="var(--border)" />
+                        <PolarAngleAxis dataKey="topic" tick={{ fill: 'var(--text-muted)', fontSize: 12 }} />
                         <PolarRadiusAxis angle={30} domain={[0, 3000]} tick={false} axisLine={false} />
                         <Radar name="Elo" dataKey="elo" stroke="#30d158" fill="#30d158" fillOpacity={0.4} />
                     </RadarChart>

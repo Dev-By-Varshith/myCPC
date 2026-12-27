@@ -42,12 +42,23 @@
     btn.textContent = '🧬 Send to VS Code';
     btn.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:9999;background:#2ea043;color:#fff;border:none;border-radius:6px;padding:8px 16px;cursor:pointer;font-size:13px;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.3);';
     btn.addEventListener('click', async () => {
-      try {
-        const res = await fetch(globalThis.APP_CONFIG.listenerUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-        btn.textContent = res.ok ? '✓ Sent!' : '✗ Failed';
-        btn.style.background = res.ok ? '#4ade80' : '#f87171';
-        if (res.ok) btn.style.color = '#000';
-      } catch { btn.textContent = '✗ VS Code offline'; btn.style.background = '#f87171'; }
+      const ui = window.MyCPCUI;
+      btn.disabled = true;
+      btn.textContent = 'Sending...';
+      const result = ui ? await ui.sendToVSCode(payload) : { ok: false, error: 'myCPC UI helper unavailable' };
+      btn.disabled = false;
+      if (result.ok) {
+        btn.textContent = '✓ Sent to VS Code!';
+        btn.style.background = '#16A34A';
+        btn.style.color = '#fff';
+        ui?.showToast('Problem sent to VS Code. DNA tracking started.', 'success');
+        chrome.runtime.sendMessage({ type: 'SENT_TO_VSCODE', problem: payload.name }, () => { void chrome.runtime.lastError; });
+      } else {
+        btn.textContent = '✗ Send failed';
+        btn.style.background = '#B91C1C';
+        btn.style.color = '#fff';
+        ui?.showError('Could not reach VS Code on port 10043. Open the extension host (F5) and retry.');
+      }
     });
     document.body.appendChild(btn);
   }

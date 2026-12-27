@@ -16,6 +16,7 @@ import { MultiLangRunner, TestCaseResult } from './runner/MultiLangRunner';
 import { StressTest }                   from './runner/StressTest';
 import { CFSubmitter }                  from './submit/CFSubmitter';
 import { SessionAnalyzer, SessionEvent, CodeSnapshot } from './analysis/SessionAnalyzer';
+import { TelemetryExtractor, SessionTelemetryBundle } from './analysis/TelemetryExtractor';
 import { ReportGenerator }              from './analysis/ReportGenerator';
 import { getBackendUrl, getListenerPort } from './env';
 
@@ -41,10 +42,7 @@ let debounceTimer: NodeJS.Timeout | null    = null;
 let stressSignal                   = { aborted: false };
 
 // ── Progressive Hint State ────────────────────────────────────────────────────
-let hintCheckInterval: NodeJS.Timeout | null = null;
 let hintsOffered       = 0;    // how many hints offered this session
-let lastHintOfferedAt  = 0;    // timestamp of last hint offer
-const HINT_THRESHOLDS  = [20 * 60 * 1000, 30 * 60 * 1000, 40 * 60 * 1000]; // 20, 30, 40 min
 
 // ── Contest Mode State ───────────────────────────────────────────────────────
 let contestModeActive    = false;
@@ -79,6 +77,86 @@ function ensureMycpcDir() {
   return d;
 }
 
+function sessionsDir(): string | null {
+  const d = mycpcDir();
+  return d ? path.join(d, 'sessions') : null;
+}
+
+function ensureSessionsDir(): string | null {
+  const d = sessionsDir();
+  if (d && !fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+  return d;
+}
+
+function postJsonWithTimeout(urlStr: string, body: string, timeoutMs = 2500): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlStr);
+    const isHttps = url.protocol === 'https:';
+    const client: typeof https = isHttps ? https : (http as any);
+    const req = client.request({
+      hostname: url.hostname,
+      port: url.port || (isHttps ? 443 : 80),
+      path: url.pathname + url.search,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body)
+      }
+    }, (res: http.IncomingMessage) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode || 0));
+    });
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('Telemetry ingest timed out')));
+    req.write(body);
+    req.end();
+  });
+}
+
+async function ingestTelemetryBundle(bundle: SessionTelemetryBundle): Promise<void> {
+  try {
+    const status = await postJsonWithTimeout(`${getBackendUrl()}/api/harness/ingest`, JSON.stringify(bundle));
+    if (status < 200 || status >= 300) {
+      console.warn('[myCPC] Telemetry ingest returned HTTP', status);
+    }
+  } catch (e: any) {
+    console.warn('[myCPC] Telemetry ingest unavailable:', e?.message || e);
+  }
+}
+
+function finalizeSessionTelemetry(
+  reason: string,
+  opts: { verdict?: string; language?: string; skipIngest?: boolean } = {}
+): SessionTelemetryBundle | null {
+  if (!activeProblem || !activeProblemConfig) return null;
+  const cfHandle = vscode.workspace.getConfiguration('mycpc').get<string>('cfHandle') || 'unknown';
+  const configuredLang = vscode.workspace.getConfiguration('mycpc').get<string>('language') || 'cpp';
+  const language = opts.language || (activeSourceFile ? MultiLangRunner.detectLanguage(activeSourceFile) : configuredLang);
+  const bundle = TelemetryExtractor.extract({
+    problemName: activeProblem,
+    problemConfig: activeProblemConfig,
+    events: sessionEvents,
+    snapshots: codeSnapshots,
+    cfHandle,
+    language,
+    finalVerdict: opts.verdict,
+    endedAt: Date.now()
+  });
+  const dir = ensureSessionsDir();
+  if (dir) {
+    try {
+      const file = path.join(dir, `${TelemetryExtractor.safeProblemId(bundle.problem_id)}.json`);
+      fs.writeFileSync(file, JSON.stringify(bundle, null, 2));
+    } catch (e) {
+      console.error('[myCPC] Failed to write telemetry bundle:', e);
+    }
+  }
+  if (!opts.skipIngest) {
+    void ingestTelemetryBundle(bundle);
+  }
+  return bundle;
+}
+
 function getCppTemplate(problemPayload: ProblemMeta): string {
   const tplPath = vscode.workspace.getConfiguration('mycpc').get<string>('templatePath');
   if (tplPath && fs.existsSync(tplPath)) return fs.readFileSync(tplPath, 'utf8');
@@ -108,6 +186,7 @@ function startSession(problemName: string, config: ProblemMeta, workspacePath: s
   lastEditTimestamps = [];
 
   const dir = ensureMycpcDir()!;
+  ensureSessionsDir();
   activeSessionFile = path.join(dir, `session_${problemName}.json`);
   fs.writeFileSync(activeSessionFile, JSON.stringify([]));
 
@@ -155,9 +234,6 @@ function startSession(problemName: string, config: ProblemMeta, workspacePath: s
   statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
   statusBarItem.tooltip = 'myCPC: DNA session active — click for report';
 
-  // Start hint monitor
-  startHintMonitor();
-
   // Initialize test view with the loaded tests
   testViewProvider.updateState({
     globalStatus: 'Idle',
@@ -176,8 +252,11 @@ function startSession(problemName: string, config: ProblemMeta, workspacePath: s
   });
 }
 
-function stopSession() {
+function stopSession(opts: { skipFinalize?: boolean } = {}) {
   if (!activeProblem) return;
+  if (!opts.skipFinalize) {
+    finalizeSessionTelemetry('session_stop');
+  }
   flushChanges();
   if (snapshotInterval) { clearInterval(snapshotInterval); snapshotInterval = null; }
   if (timerInterval)    { clearInterval(timerInterval); timerInterval = null; }
@@ -194,7 +273,6 @@ function stopSession() {
   lastEditTimestamps = [];
 
   dnaLivePanelProvider.reset();
-  stopHintMonitor();
 }
 
 function takeCodeSnapshot() {
@@ -214,7 +292,11 @@ function flushChanges() {
 
 // ── DNA Analysis Trigger ──────────────────────────────────────────────────────
 
-async function triggerAnalysis(context: vscode.ExtensionContext) {
+async function triggerAnalysis(
+  context: vscode.ExtensionContext,
+  reason: 'manual' | 'ac' = 'manual',
+  explicitVerdict?: string
+) {
   if (!activeProblem || !activeProblemConfig) {
     vscode.window.showWarningMessage('myCPC: No active session to analyze.');
     return;
@@ -224,12 +306,17 @@ async function triggerAnalysis(context: vscode.ExtensionContext) {
   const editor = vscode.window.activeTextEditor;
   const finalCode = editor ? editor.document.getText() : '';
 
-  sessionEvents.push({ timestamp: Date.now(), event: 'test_result', verdict: 'AC' });
   flushChanges();
+
+  const telemetry = finalizeSessionTelemetry(
+    reason === 'ac' ? 'local_ac' : 'manual_analyze',
+    { verdict: explicitVerdict ?? (reason === 'ac' ? 'AC' : undefined) }
+  );
 
   const summary = SessionAnalyzer.buildSummary(
     activeProblem, activeProblemConfig, sessionEvents, codeSnapshots, finalCode
   );
+  (summary as any).telemetry = telemetry;
 
   statusBarItem.text = `$(loading~spin) myCPC: Analyzing DNA...`;
 
@@ -270,7 +357,7 @@ async function triggerAnalysis(context: vscode.ExtensionContext) {
     statusBarItem.text = `$(error) myCPC: Backend Offline`;
   }
 
-  stopSession();
+  stopSession({ skipFinalize: true });
 }
 
 // ── Test Running ──────────────────────────────────────────────────────────────
@@ -347,8 +434,12 @@ async function runAllTests(context: vscode.ExtensionContext) {
   const allAC = results.length > 0 && results.every(r => r.status === 'AC');
   const autoAnalyze = vscode.workspace.getConfiguration('mycpc').get<boolean>('autoAnalyzeOnAC') ?? true;
 
-  if (allAC && autoAnalyze) {
-    await triggerAnalysis(context);
+  if (allAC) {
+    if (autoAnalyze) {
+      await triggerAnalysis(context, 'ac', 'AC');
+    } else {
+      finalizeSessionTelemetry('local_ac', { verdict: 'AC' });
+    }
   }
 }
 
@@ -928,6 +1019,16 @@ async function submitToCF() {
   const verdictText = result.verdict || 'Unknown';
   const isAC = verdictText === 'Accepted';
 
+  sessionEvents.push({
+    timestamp: Date.now(),
+    event: 'submit',
+    verdict: verdictText,
+    submission_id: result.submissionId
+  });
+  if (isAC && activeProblem) {
+    finalizeSessionTelemetry('cf_ac', { verdict: 'AC' });
+  }
+
   statusBarItem.text = isAC ? `$(check) myCPC: Accepted ✓` : `$(warning) myCPC: ${verdictText}`;
   problemPanelProvider.setSubmitStatus(
     isAC ? `Passed ${result.passedTests} tests` : `Failed on test ${(result.passedTests || 0) + 1}`,
@@ -1049,49 +1150,18 @@ function startCCServer(context: vscode.ExtensionContext) {
 // ── Deactivate ────────────────────────────────────────────────────────────────
 
 export function deactivate() {
+  if (activeProblem) {
+    finalizeSessionTelemetry('deactivate');
+  }
   flushChanges();
   if (snapshotInterval) clearInterval(snapshotInterval);
   if (timerInterval) clearInterval(timerInterval);
-  if (hintCheckInterval) clearInterval(hintCheckInterval);
   if (contestTimerInterval) clearInterval(contestTimerInterval);
   if (ccServer) ccServer.close();
   bugTracker?.dispose();
 }
 
 // ── Progressive Hint System ───────────────────────────────────────────────────
-
-function startHintMonitor() {
-  hintsOffered = 0;
-  lastHintOfferedAt = 0;
-
-  if (hintCheckInterval) clearInterval(hintCheckInterval);
-  hintCheckInterval = setInterval(() => {
-    if (!activeProblem || !sessionStartedAt) return;
-
-    const elapsed = Date.now() - sessionStartedAt;
-    const threshold = HINT_THRESHOLDS[hintsOffered] ?? null;
-    if (threshold === null) return; // All hints exhausted
-
-    // Check if user is stuck (no recent AC, elapsed > threshold)
-    const hasAC = sessionEvents.some(e => e.event === 'test_result' && e.verdict === 'AC');
-    if (hasAC) {
-      clearInterval(hintCheckInterval!);
-      hintCheckInterval = null;
-      return;
-    }
-
-    const timeSinceLastHint = lastHintOfferedAt ? Date.now() - lastHintOfferedAt : Infinity;
-
-    if (elapsed >= threshold && timeSinceLastHint > 9 * 60 * 1000) {
-      offerProgressiveHint(undefined);
-    }
-  }, 60000); // Check every minute
-}
-
-function stopHintMonitor() {
-  if (hintCheckInterval) { clearInterval(hintCheckInterval); hintCheckInterval = null; }
-  hintsOffered = 0;
-}
 
 async function offerProgressiveHint(context: vscode.ExtensionContext | undefined) {
   if (!activeProblem || !activeProblemConfig) {
@@ -1134,7 +1204,6 @@ async function offerProgressiveHint(context: vscode.ExtensionContext | undefined
   const userCode = editor?.document.getText() || '';
 
   sessionEvents.push({ timestamp: Date.now(), event: 'hint_requested', hintLevel });
-  lastHintOfferedAt = Date.now();
   hintsOffered++;
 
   if (!nvidiaKey) {
@@ -1289,7 +1358,4 @@ async function showBugPatterns() {
     placeHolder: 'These are patterns detected from your DNA session history'
   });
 }
-
-// Wire hint monitor into session start/stop
-const _origStartSession = startSession;
 

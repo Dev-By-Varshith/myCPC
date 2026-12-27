@@ -76,7 +76,9 @@ class SessionAnalyzer {
             const icon = e.verdict === 'AC' ? '✅' : e.verdict === 'WA' ? '❌' : '⏱';
             lines.push(`${icon} ${minIn}m — ${e.verdict}`);
         });
-        lines.push(`🏁 AC — Problem Solved`);
+        const hasAC = events.some(e => e.event === 'test_result' && e.verdict === 'AC') ||
+            events.some(e => e.event === 'submit' && e.verdict === 'AC');
+        lines.push(hasAC ? `🏁 AC — Problem Solved` : `🏁 Session Ended`);
         return lines.join('\n');
     }
     /** Quick local style classification — no LLM needed */

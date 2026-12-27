@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-mycpc-extension>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -158,6 +158,68 @@
   .hist-v-ac  { color: #4ade80; }
   .hist-v-wa  { color: #f87171; }
   .hist-time  { font-size: 10px; color: #64748b; font-family: monospace; }
+
+  /* ── Theme Studio ── */
+  body { background: var(--mycpc-bg, #0d1117); color: var(--mycpc-text, #c9d1d9); }
+  .header {
+    background: linear-gradient(135deg, var(--mycpc-panel, #161b22) 0%, var(--mycpc-bg, #0d1117) 100%);
+    border-bottom-color: var(--mycpc-border, rgba(94,207,255,0.15));
+  }
+  .brand-name { color: var(--mycpc-accent, #5ecfff); }
+  .brand-sub, .section-label, .field-label, .intel-lbl, .hist-time { color: var(--mycpc-muted, #64748b); }
+  .problem-card, .intel-card, .field-input {
+    background: var(--mycpc-card, #161b22);
+    border-color: var(--mycpc-border, rgba(94,207,255,0.2));
+    color: var(--mycpc-text, #e6edf3);
+  }
+  .problem-name { color: var(--mycpc-text, #e6edf3); }
+  .tabs { background: var(--mycpc-bg, #0d1117); border-bottom-color: var(--mycpc-border, rgba(94,207,255,0.12)); }
+  .tab.active { color: var(--mycpc-accent, #5ecfff); border-bottom-color: var(--mycpc-accent, #5ecfff); }
+  .conn-bar { border-bottom-color: var(--mycpc-border, rgba(94,207,255,0.12)); }
+  .save-btn {
+    background: var(--mycpc-border, rgba(94,207,255,0.1));
+    border-color: var(--mycpc-border-strong, rgba(94,207,255,0.25));
+    color: var(--mycpc-accent, #5ecfff);
+  }
+  .val-cf { color: var(--mycpc-gold, #fbbf24); }
+  .val-you { color: var(--mycpc-purple, #a78bfa); }
+  .val-time { color: var(--mycpc-accent, #5ecfff); }
+  .field-input option { background: var(--mycpc-panel, #161b22); color: var(--mycpc-text, #e6edf3); }
+  .theme-tab .section { padding: 12px 16px 16px; }
+  .preset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 2px; }
+  .preset-card {
+    display: flex; align-items: center; gap: 7px; padding: 7px 9px;
+    background: var(--mycpc-card, #161b22); color: var(--mycpc-text, #c9d1d9);
+    border: 1px solid var(--mycpc-border, rgba(94,207,255,0.2)); border-radius: 6px;
+    cursor: pointer; font-family: inherit; font-size: 11px; text-align: left;
+  }
+  .preset-card.active {
+    border-color: var(--mycpc-accent, #5ecfff);
+    box-shadow: 0 0 0 1px var(--mycpc-accent, #5ecfff);
+  }
+  .preset-swatch {
+    width: 14px; height: 14px; border-radius: 4px; flex-shrink: 0;
+    border: 1px solid rgba(255,255,255,0.25);
+  }
+  .accent-row { display: flex; align-items: center; gap: 6px; }
+  .accent-color {
+    width: 36px; height: 30px; padding: 2px; cursor: pointer;
+    background: var(--mycpc-card, #161b22); border: 1px solid var(--mycpc-border, rgba(94,207,255,0.2));
+    border-radius: 5px;
+  }
+  .accent-reset {
+    padding: 6px 8px; font-size: 10px; cursor: pointer; border-radius: 5px;
+    background: transparent; color: var(--mycpc-muted, #94a3b8);
+    border: 1px solid var(--mycpc-border, rgba(94,207,255,0.2)); white-space: nowrap;
+  }
+  .theme-note { font-size: 10px; color: var(--mycpc-muted, #94a3b8); line-height: 1.5; }
+  .focus-label {
+    display: flex; align-items: flex-start; gap: 7px; padding: 8px 9px;
+    background: var(--mycpc-card, #161b22); border: 1px solid var(--mycpc-border, rgba(94,207,255,0.2));
+    border-radius: 6px; cursor: pointer; line-height: 1.45;
+  }
+  .focus-label input { margin-top: 2px; accent-color: var(--mycpc-accent, #5ecfff); }
+  .theme-saved { font-size: 10px; color: var(--mycpc-green, #4ade80); text-align: center; min-height: 14px; }
 </style>
 </head>
 <body>
@@ -182,6 +244,7 @@
 <div class="tabs">
   <div class="tab active" data-tab="problem">Problem</div>
   <div class="tab" data-tab="history">History</div>
+  <div class="tab" data-tab="theme">Theme</div>
   <div class="tab" data-tab="settings">Settings</div>
 </div>
 
@@ -245,7 +308,36 @@
   </div>
 </div>
 
+<!-- Theme Tab -->
+<div class="tab-content theme-tab" id="tab-theme">
+  <div class="section">
+    <div class="section-label">Theme Studio</div>
+    <div class="settings-form">
+      <div>
+        <label class="field-label" for="themePreset">Preset Theme</label>
+        <select class="field-input" id="themePreset"></select>
+      </div>
+      <div class="preset-grid" id="presetGrid"></div>
+      <div>
+        <label class="field-label" for="themeAccent">Custom Accent</label>
+        <div class="accent-row">
+          <input class="accent-color" type="color" id="themeAccent" value="#38BDF8" aria-label="Custom accent color">
+          <input class="field-input" type="text" id="themeAccentHex" value="#38BDF8" maxlength="7" spellcheck="false" placeholder="#38BDF8" aria-label="Accent hex color">
+          <button class="accent-reset" type="button" id="themeAccentReset">Reset</button>
+        </div>
+      </div>
+      <label class="focus-label" for="focusMode">
+        <input type="checkbox" id="focusMode">
+        <span><strong>Focus Mode</strong><br>Hides tags, solved counts, and sidebar clutter on Codeforces pages.</span>
+      </label>
+      <div class="theme-saved" id="themeSaved" aria-live="polite"></div>
+      <div class="theme-note">Themes apply immediately to the popup, sidebar, and injected page UI. Saved with Chrome sync.</div>
+    </div>
+  </div>
+</div>
+
 <script src="../config.js"></script>
+<script src="../content/theme.js"></script>
 <script src="popup.js"></script>
 </body>
 </html>

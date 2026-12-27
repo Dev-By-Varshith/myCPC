@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { Shield, AlertTriangle } from 'lucide-react';
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3002';
@@ -8,7 +8,6 @@ const CoachPortal = () => {
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
-        setLoading(true);
         fetch(`${BACKEND}/api/coach/students`)
             .then(res => res.json())
             .then(data => {
@@ -29,7 +28,7 @@ const CoachPortal = () => {
         if (!arch) return 'var(--text-muted)';
         switch(arch) {
             case 'Trial-and-Error': return 'var(--cf-tle-orange)';
-            case 'Planner': return '#30d158';
+            case 'Planner': return 'var(--icpc-green)';
             case 'Sprinter': return 'var(--icpc-blue)';
             default: return 'var(--text-muted)';
         }
@@ -37,8 +36,8 @@ const CoachPortal = () => {
 
     return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            <div className="cf-card" style={{ padding: '24px', background: 'linear-gradient(135deg, rgba(94,207,255,0.1) 0%, rgba(142,68,255,0.1) 100%)' }}>
-                <h2 style={{ fontSize: '24px', fontWeight: 900, color: 'white', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div className="cf-card" style={{ padding: '24px', background: 'linear-gradient(135deg, rgba(94,207,255,0.14) 0%, rgba(142,68,255,0.1) 100%)' }}>
+                <h2 style={{ fontSize: '24px', fontWeight: 900, color: 'var(--text-dark)', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <Shield color="#8E44FF" /> Coach Portal
                 </h2>
                 <p className="text-secondary" style={{ marginTop: '8px', maxWidth: '600px', lineHeight: 1.5 }}>
@@ -59,10 +58,11 @@ const CoachPortal = () => {
                         <div key={idx} className="cf-card" style={{ padding: '20px' }}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '16px' }}>
                                 <div>
-                                    <h3 style={{ margin: 0, color: 'white', fontSize: '18px' }}>{student.cf_handle}</h3>
+                                    <h3 style={{ margin: 0, color: 'var(--text-dark)', fontSize: '18px' }}>{student.cf_handle}</h3>
                                     <div style={{ 
                                         display: 'inline-block', 
-                                        background: 'rgba(255,255,255,0.1)', 
+                                        background: 'var(--bg-code)',
+                                        border: '1px solid var(--border)',
                                         padding: '4px 8px', 
                                         borderRadius: '4px', 
                                         fontSize: '12px', 
@@ -82,7 +82,7 @@ const CoachPortal = () => {
                                 <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
                                     <AlertTriangle size={12} /> WEAKEST TOPIC
                                 </div>
-                                <div style={{ color: 'white', fontWeight: 500 }}>{student.weakness || 'Not enough data yet'}</div>
+                                <div style={{ color: 'var(--text-dark)', fontWeight: 500 }}>{student.weakness || 'Not enough data yet'}</div>
                             </div>
                         </div>
                     ))}

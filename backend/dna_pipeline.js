@@ -1,23 +1,34 @@
 'use strict';
-/**
- * myCPC — Coder DNA Analysis Pipeline
- * 
- * Handles:
- *  1. API Key Pool rotation (round-robin across N keys)
- *  2. Per-user quota enforcement (free tier: 10/month)
- *  3. Gemini Flash prompt engineering
- *  4. Structured report parsing
- */
 
-const https = require('https');
+const {
+  initHarness,
+  deriveBundleFromSession,
+  computeCognitiveFingerprint,
+  findMatchedPassiveEvents,
+  upsertPassiveEvents,
+  resolveProblemMeta,
+  scheduleUpsolveAfterFail,
+  normalizeVerdict
+} = require('./harness');
+const {
+  getLLMConfig,
+  runTwoStageSocratic,
+  buildDeterministicPlanner
+} = require('./llm');
+const elo = require('./elo_engine');
 
-// ── Key Pool Management ──────────────────────────────────────────────────────
-let db; // injected by server.js
+let db;
+
+function ensureColumn(targetDb, table, column, definition) {
+  const cols = targetDb.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some(c => c.name === column)) {
+    targetDb.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
 
 function initDNA(_db) {
   db = _db;
 
-  // Ensure tables exist
   db.exec(`
     CREATE TABLE IF NOT EXISTS api_key_pool (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,7 +56,10 @@ function initDNA(_db) {
       hesitation_count INTEGER DEFAULT 0,
       style_signals TEXT DEFAULT '[]',
       status TEXT DEFAULT 'pending',
-      submitted_at TEXT DEFAULT (datetime('now'))
+      submitted_at TEXT DEFAULT (datetime('now')),
+      telemetry_json TEXT,
+      fingerprint_json TEXT,
+      reflection TEXT
     );
 
     CREATE TABLE IF NOT EXISTS dna_reports (
@@ -59,9 +73,14 @@ function initDNA(_db) {
       growth_plan TEXT,
       dna_axes TEXT,
       raw_llm_response TEXT,
-      llm_model TEXT DEFAULT 'gemini-1.5-flash',
+      llm_model TEXT DEFAULT 'deterministic-v1',
       tokens_used INTEGER DEFAULT 0,
-      generated_at TEXT DEFAULT (datetime('now'))
+      generated_at TEXT DEFAULT (datetime('now')),
+      fingerprint TEXT,
+      socratic_question TEXT,
+      micro_drill TEXT,
+      provider TEXT DEFAULT 'deterministic',
+      deterministic INTEGER DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS dna_profile (
@@ -79,21 +98,25 @@ function initDNA(_db) {
     );
   `);
 
+  ensureColumn(db, 'dna_reports', 'fingerprint', 'TEXT');
+  ensureColumn(db, 'dna_reports', 'socratic_question', 'TEXT');
+  ensureColumn(db, 'dna_reports', 'micro_drill', 'TEXT');
+  ensureColumn(db, 'dna_reports', 'provider', 'TEXT');
+  ensureColumn(db, 'dna_reports', 'deterministic', 'INTEGER');
+  initHarness(db);
+
   console.log('[DNA] Pipeline initialized.');
 }
 
-// ── Key Pool: Select best key ────────────────────────────────────────────────
 function selectKey(userProvidedKey) {
   if (userProvidedKey) return { keyValue: userProvidedKey, poolId: null };
 
-  // Reset daily counters if needed
   db.prepare(`
-    UPDATE api_key_pool 
+    UPDATE api_key_pool
     SET requests_today = 0, tokens_today = 0, last_reset_date = date('now')
     WHERE last_reset_date < date('now') AND is_active = 1
   `).run();
 
-  // Pick key with lowest requests today (round-robin with lowest load)
   const key = db.prepare(`
     SELECT id, key_value, requests_today
     FROM api_key_pool
@@ -102,37 +125,34 @@ function selectKey(userProvidedKey) {
     LIMIT 1
   `).get();
 
-  if (!key) return null; // All keys exhausted for today
+  if (!key) return null;
   return { keyValue: key.key_value, poolId: key.id };
 }
 
 function incrementKeyUsage(poolId, tokensUsed) {
   if (!poolId) return;
   db.prepare(`
-    UPDATE api_key_pool 
+    UPDATE api_key_pool
     SET requests_today = requests_today + 1, tokens_today = tokens_today + ?
     WHERE id = ?
   `).run(tokensUsed || 0, poolId);
 }
 
-// ── User Quota Check ─────────────────────────────────────────────────────────
 const FREE_MONTHLY_LIMIT = 10;
 
 function checkAndDecrementQuota(cfHandle, userOwnKey) {
-  if (userOwnKey) return { allowed: true, remaining: 999 }; // BYOK = unlimited
+  if (userOwnKey) return { allowed: true, remaining: 999 };
 
-  const monthKey = `dna_quota_${new Date().toISOString().slice(0, 7)}`; // "2025-07"
+  const monthKey = `dna_quota_${new Date().toISOString().slice(0, 7)}`;
   const row = db.prepare(`
-    SELECT value FROM user_kv 
+    SELECT value FROM user_kv
     WHERE key = ? AND user_id = (SELECT id FROM users WHERE cf_handle = ? LIMIT 1)
   `).get(monthKey, cfHandle);
 
   const used = row ? parseInt(row.value) : 0;
   const remaining = FREE_MONTHLY_LIMIT - used;
-
   if (remaining <= 0) return { allowed: false, remaining: 0 };
 
-  // Decrement
   const userId = db.prepare(`SELECT id FROM users WHERE cf_handle = ? LIMIT 1`).get(cfHandle)?.id;
   if (userId) {
     db.prepare(`
@@ -141,27 +161,21 @@ function checkAndDecrementQuota(cfHandle, userOwnKey) {
       ON CONFLICT(user_id, key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = datetime('now')
     `).run(userId, monthKey, '1');
   }
-
   return { allowed: true, remaining: remaining - 1 };
 }
 
-// ── Heuristic Style Analyzer ─────────────────────────────────────────────────
 function analyzeSessionHeuristics(events) {
   const signals = new Set();
   let hesitationCount = 0;
   let rewriteCount = 0;
   let waCount = 0;
   let tleCount = 0;
-  let compilationAttempts = 0;
+  const edits = (Array.isArray(events) ? events : []).filter(e => e && e.event === 'edit').sort((a, b) => a.timestamp - b.timestamp);
+  const testRuns = (Array.isArray(events) ? events : []).filter(e => e && e.event === 'test_run');
+  const testResults = (Array.isArray(events) ? events : []).filter(e => e && e.event === 'test_result');
+  const codeLengths = edits.map(e => Number(e.code_length)).filter(l => Number.isFinite(l) && l > 0);
+  const compilationAttempts = testRuns.length;
 
-  const edits = events.filter(e => e.event === 'edit').sort((a, b) => a.timestamp - b.timestamp);
-  const testRuns = events.filter(e => e.event === 'test_run');
-  const testResults = events.filter(e => e.event === 'test_result');
-  const codeLengths = edits.map(e => e.code_length).filter(Boolean);
-
-  compilationAttempts = testRuns.length;
-
-  // Hesitation detection (gaps > 2 min between edits)
   for (let i = 1; i < edits.length; i++) {
     const gapSec = (edits[i].timestamp - edits[i - 1].timestamp) / 1000;
     if (gapSec > 120) {
@@ -170,26 +184,22 @@ function analyzeSessionHeuristics(events) {
     }
   }
 
-  // Rewrite detection (code length drops > 20%)
   for (let i = 1; i < codeLengths.length; i++) {
     const prevLen = codeLengths[i - 1];
     const curLen = codeLengths[i];
-    if (prevLen > 100 && curLen < prevLen * 0.8) {
-      rewriteCount++;
-    }
+    if (prevLen > 100 && curLen < prevLen * 0.8) rewriteCount++;
   }
 
-  // Count WA/TLE
   testResults.forEach(e => {
-    if (e.verdict === 'WA') waCount++;
-    if (e.verdict === 'TLE') tleCount++;
+    const v = normalizeVerdict(e.verdict);
+    if (v === 'WA') waCount++;
+    if (v === 'TLE') tleCount++;
   });
 
   const totalTimeSec = edits.length > 1
     ? (edits[edits.length - 1].timestamp - edits[0].timestamp) / 1000
     : 0;
 
-  // Style classification
   if (tleCount >= 2) signals.add('brute-forcer');
   if (waCount >= 4) signals.add('panic-submitter');
   if (rewriteCount >= 3) signals.add('refactorer');
@@ -198,11 +208,10 @@ function analyzeSessionHeuristics(events) {
   if (totalTimeSec < 600 && waCount <= 1 && compilationAttempts <= 2) signals.add('fast-solver');
   if (hesitationCount === 0 && compilationAttempts >= 5) signals.add('trial-and-error');
 
-  // DNA Axes (0-100 scores)
   const speedScore = Math.max(0, Math.min(100, 100 - Math.floor(totalTimeSec / 60)));
   const accuracyScore = Math.max(0, Math.min(100, 100 - waCount * 15 - tleCount * 10));
   const cleanlinessScore = Math.max(0, Math.min(100, 100 - rewriteCount * 20));
-  const resilienceScore = Math.max(0, Math.min(100, 50 + (waCount > 0 && testResults.some(e => e.verdict === 'AC') ? 30 : 0) - hesitationCount * 5));
+  const resilienceScore = Math.max(0, Math.min(100, 50 + (waCount > 0 && testResults.some(e => normalizeVerdict(e.verdict) === 'AC') ? 30 : 0) - hesitationCount * 5));
 
   return {
     styleSignals: Array.from(signals),
@@ -216,110 +225,93 @@ function analyzeSessionHeuristics(events) {
   };
 }
 
-// ── Gemini Flash Caller ──────────────────────────────────────────────────────
-function callGeminiFlash(apiKey, prompt) {
-  return new Promise((resolve, reject) => {
-    const body = JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.7,
-        maxOutputTokens: 1200,
-        responseMimeType: 'application/json'
-      }
+function buildDeterministicReport(fingerprint, heuristics, bundle, passiveEvents) {
+  const planner = buildDeterministicPlanner(fingerprint);
+  const f = fingerprint;
+  const local = fingerprint.local_test_runs || bundle.local_test_runs;
+  const failed = local.CE + local.WA + local.TLE + local.RE;
+  const mins = Math.round((bundle.duration_ms || 0) / 60000);
+  const stuckMs = bundle.npsm_state_durations_ms?.STUCK || 0;
+  const editorialCount = (bundle.help_signals?.editorial_used || 0) +
+    passiveEvents.filter(e => /editorial|solution|peek|hint/i.test(String(e.event_type || ''))).length;
+
+  const strugglePoints = [];
+  if (failed > 0) {
+    strugglePoints.push({
+      timestamp: `${mins} min`,
+      issue: 'Local verdict failures',
+      explanation: `Recorded ${local.WA} WA, ${local.TLE} TLE, ${local.RE} RE and ${local.CE} CE across ${local.total} local test results.`
     });
-
-    const options = {
-      hostname: 'generativelanguage.googleapis.com',
-      path: `/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body)
-      }
-    };
-
-    const req = https.request(options, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          const json = JSON.parse(data);
-          const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
-          const tokensUsed = json.usageMetadata?.totalTokenCount || 0;
-          if (!text) {
-            console.error('[DNA] Gemini returned no text:', JSON.stringify(json).slice(0, 300));
-            reject(new Error('Gemini returned empty response'));
-            return;
-          }
-          // Parse the JSON from Gemini's response
-          let parsed;
-          try { parsed = JSON.parse(text); }
-          catch { parsed = { styleSummary: text, strugglePoints: [], pivotAnalysis: '', growthPlan: [] }; }
-          resolve({ report: parsed, tokensUsed });
-        } catch (e) { reject(e); }
-      });
+  }
+  if (f.thrash_index >= 0.35) {
+    strugglePoints.push({
+      timestamp: `${mins} min`,
+      issue: 'Implementation churn',
+      explanation: `Thrash index ${f.thrash_index} with ${bundle.u_turn_count} undo turns/rewrites in ${bundle.edit_count} edits.`
     });
+  }
+  if (f.red_score >= 0.35) {
+    strugglePoints.push({
+      timestamp: `${mins} min`,
+      issue: 'Repeated error loop',
+      explanation: `Repeated error density reached ${f.red_score}; the same failure class recurred.`
+    });
+  }
+  if (f.tilt_score >= 0.35) {
+    strugglePoints.push({
+      timestamp: `${mins} min`,
+      issue: 'Tilt pressure',
+      explanation: `Tilt score ${f.tilt_score} driven by submit bursts, stuck time or external-answer checks.`
+    });
+  }
+  if (stuckMs >= 120000) {
+    strugglePoints.push({
+      timestamp: `${mins} min`,
+      issue: 'Long stuck interval',
+      explanation: `About ${Math.round(stuckMs / 60000)} minutes were spent in the STUCK state without productive edits.`
+    });
+  }
 
-    req.on('error', reject);
-    req.write(body);
-    req.end();
-  });
+  const growthPlan = [
+    { title: 'Apply the micro-drill', detail: planner.micro_drill },
+    {
+      title: 'Tighten hypothesis loops',
+      detail: f.red_score >= 0.4
+        ? 'After each failing test, state one falsifiable cause before editing again.'
+        : 'Run the smallest counterexample for each hypothesis before expanding the implementation.'
+    },
+    {
+      title: 'Protect planning time',
+      detail: f.planning_ratio < 0.08
+        ? 'Write the invariant, edge cases and complexity target before the first edit.'
+        : 'Keep the current upfront planning habit and verify it against post-AC elapsed time.'
+    }
+  ];
+
+  const isAC = bundle.final_verdict === 'AC';
+  return {
+    styleSummary: `Archetype: ${f.archetype}. Planning ${f.planning_ratio}, thrash ${f.thrash_index}, RED ${f.red_score}, tilt ${f.tilt_score} over ${mins} minutes.`,
+    strugglePoints,
+    pivotAnalysis: isAC
+      ? `The session converged to AC with ${local.total} local test result(s) and ${bundle.submit_burst_count} submit burst(s).`
+      : `The session ended without a verified AC after ${local.total} local test result(s); the next step is to isolate one failing case.`,
+    growthPlan,
+    merit: f.archetype === 'Architect'
+      ? 'Strong upfront planning translated into a clear implementation path.'
+      : 'Maintained enough telemetry discipline to keep the failure loop observable.',
+    demerit: f.bottleneck_diagnosis,
+    root_cause: planner.root_cause,
+    socratic_question: planner.socratic_question,
+    micro_drill: planner.micro_drill,
+    fingerprint: f,
+    deterministic: true,
+    editorial_used: editorialCount > 0
+  };
 }
 
-// ── Prompt Engineering ───────────────────────────────────────────────────────
-function buildPrompt(sessionData, heuristics) {
-  const {
-    problemName, problemConfig, finalCode,
-  } = sessionData;
-
-  const { styleSignals, hesitationCount, rewriteCount, waCount, tleCount,
-    compilationAttempts, totalTimeSec, dnaAxes } = heuristics;
-
-  const totalMins = Math.round(totalTimeSec / 60);
-  const timeLimit = problemConfig?.timeLimit || 'unknown';
-  const testCount = problemConfig?.tests?.length || 0;
-
-  return `You are an expert competitive programming coach analyzing a real coding session telemetry.
-Analyze the data and respond ONLY with a JSON object in exactly this format:
-{
-  "styleSummary": "2-3 sentence narrative about the coder's overall thought process style",
-  "strugglePoints": [
-    { "timestamp": "relative time in session e.g. '5 min'", "issue": "short label", "explanation": "1 sentence" }
-  ],
-  "pivotAnalysis": "1-2 sentences on the key strategic pivot moment that led to the solution",
-  "growthPlan": [
-    { "title": "short action title", "detail": "1-2 sentences of concrete advice" },
-    { "title": "short action title", "detail": "1-2 sentences of concrete advice" },
-    { "title": "short action title", "detail": "1-2 sentences of concrete advice" }
-  ],
-  "merit": "The single strongest skill demonstrated in this session (1 sentence)",
-  "demerit": "The single biggest growth area from this session (1 sentence)"
-}
-
-SESSION DATA:
-- Problem: ${problemName}
-- Time Limit: ${timeLimit}ms, Tests: ${testCount}
-- Total Session Duration: ${totalMins} minutes
-- Compilation Attempts before AC: ${compilationAttempts}
-- Wrong Answers: ${waCount}, Time Limit Exceeded: ${tleCount}
-- Detected Hesitation Pauses (thinking gaps >2 min): ${hesitationCount}
-- Major Rewrites/Backtracks (deleted >20% of code): ${rewriteCount}
-- Detected Style Signals: ${styleSignals.join(', ') || 'none detected'}
-- DNA Axes (0-100): Speed=${dnaAxes.speed}, Accuracy=${dnaAxes.accuracy}, Cleanliness=${dnaAxes.cleanliness}, Resilience=${dnaAxes.resilience}
-
-FINAL ACCEPTED CODE (${finalCode?.length || 0} chars):
-\`\`\`cpp
-${(finalCode || '').substring(0, 2000)}
-\`\`\`
-
-Focus on being specific, actionable, and honest. Reference actual patterns from the code if relevant.`;
-}
-
-// ── Update Cumulative DNA Profile ────────────────────────────────────────────
 function updateDNAProfile(cfHandle, report, dnaAxes) {
   try {
     const existing = db.prepare(`SELECT * FROM dna_profile WHERE cf_handle = ?`).get(cfHandle);
-
     if (!existing) {
       db.prepare(`
         INSERT INTO dna_profile (cf_handle, total_sessions, avg_speed_score, avg_accuracy_score, avg_cleanliness_score, avg_resilience_score, dominant_style, top_merits, top_demerits, growth_trajectory)
@@ -327,27 +319,23 @@ function updateDNAProfile(cfHandle, report, dnaAxes) {
       `).run(
         cfHandle,
         dnaAxes.speed, dnaAxes.accuracy, dnaAxes.cleanliness, dnaAxes.resilience,
-        report.styleSummary?.slice(0, 50) || '',
+        report.styleSummary?.slice(0, 80) || '',
         JSON.stringify([report.merit || '']),
         JSON.stringify([report.demerit || '']),
         JSON.stringify([{ date: new Date().toISOString().slice(0, 10), speed: dnaAxes.speed, accuracy: dnaAxes.accuracy }])
       );
     } else {
       const n = existing.total_sessions;
-      // Rolling average
       const newSpeed = ((existing.avg_speed_score * n) + dnaAxes.speed) / (n + 1);
       const newAccuracy = ((existing.avg_accuracy_score * n) + dnaAxes.accuracy) / (n + 1);
       const newCleanliness = ((existing.avg_cleanliness_score * n) + dnaAxes.cleanliness) / (n + 1);
       const newResilience = ((existing.avg_resilience_score * n) + dnaAxes.resilience) / (n + 1);
-
       const merits = JSON.parse(existing.top_merits || '[]');
       const demerits = JSON.parse(existing.top_demerits || '[]');
       if (report.merit) merits.unshift(report.merit);
       if (report.demerit) demerits.unshift(report.demerit);
-
       const trajectory = JSON.parse(existing.growth_trajectory || '[]');
       trajectory.push({ date: new Date().toISOString().slice(0, 10), speed: Math.round(dnaAxes.speed), accuracy: Math.round(dnaAxes.accuracy) });
-
       db.prepare(`
         UPDATE dna_profile SET
           total_sessions = total_sessions + 1,
@@ -371,75 +359,162 @@ function updateDNAProfile(cfHandle, report, dnaAxes) {
   }
 }
 
-// ── Main Entry Point ─────────────────────────────────────────────────────────
-async function analyzeDNASession(sessionData, userProvidedKey) {
-  const { cfHandle } = sessionData;
-
-  // 1. Quota check
-  const quota = checkAndDecrementQuota(cfHandle, userProvidedKey);
-  if (!quota.allowed) {
-    return {
-      error: 'Monthly free limit reached (10 analyses/month). Add your own Gemini API key in Settings for unlimited access.',
-      quotaRemaining: 0
-    };
+function buildMetricsForLLM(bundle, fingerprint, passiveEvents) {
+  const eventCounts = {};
+  for (const e of passiveEvents) {
+    const key = String(e.event_type || 'unknown');
+    eventCounts[key] = (eventCounts[key] || 0) + 1;
   }
+  return {
+    problem_name: bundle.problem_name,
+    problem_tags: bundle.problem_tags,
+    problem_rating: bundle.problem_rating,
+    language: bundle.language,
+    duration_ms: bundle.duration_ms,
+    final_verdict: bundle.final_verdict,
+    npsm_state: bundle.npsm_state,
+    npsm_state_durations_ms: bundle.npsm_state_durations_ms,
+    read_to_first_edit_ms: bundle.read_to_first_edit_ms,
+    u_turn_count: bundle.u_turn_count,
+    repeated_error_density: bundle.repeated_error_density,
+    RED: bundle.RED,
+    local_test_runs: bundle.local_test_runs,
+    submit_burst_count: bundle.submit_burst_count,
+    edit_count: bundle.edit_count,
+    hesitation_count: bundle.hesitation_count,
+    rewrite_count: bundle.rewrite_count,
+    help_signals: bundle.help_signals,
+    passive_event_counts: eventCounts,
+    fingerprint
+  };
+}
 
-  // 2. Heuristic analysis (free, no LLM)
+async function analyzeDNASession(sessionData, userProvidedKey) {
+  const cfHandle = sessionData.cfHandle || 'unknown';
   const events = typeof sessionData.sessionEvents === 'string'
-    ? JSON.parse(sessionData.sessionEvents)
+    ? JSON.parse(sessionData.sessionEvents || '[]')
     : (sessionData.sessionEvents || []);
+  const problemConfig = sessionData.problemConfig || {};
   const heuristics = analyzeSessionHeuristics(events);
 
-  // 3. Save session to DB
+  const bundle = deriveBundleFromSession({
+    events,
+    telemetry: sessionData.telemetry,
+    cfHandle,
+    problemConfig,
+    problemName: sessionData.problemName,
+    sessionRow: { problem_name: sessionData.problemName || 'Unknown', cf_handle: cfHandle },
+    sessionId: sessionData.telemetry?.session_id,
+    finalVerdict: sessionData.finalVerdict,
+    source: 'dna-analyze'
+  });
+  if (Array.isArray(sessionData.passiveEvents) && sessionData.passiveEvents.length) {
+    upsertPassiveEvents(db, sessionData.passiveEvents, bundle);
+  }
+  const matchedPassive = findMatchedPassiveEvents(db, bundle);
+  const fingerprint = computeCognitiveFingerprint(bundle, matchedPassive);
+
   const sessionRow = db.prepare(`
     INSERT INTO dna_sessions (
       cf_handle, problem_name, problem_config, session_events, final_code,
       total_time_sec, compilation_attempts, wa_count, tle_count,
-      rewrite_count, hesitation_count, style_signals, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'analyzing')
+      rewrite_count, hesitation_count, style_signals, status,
+      telemetry_json, fingerprint_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'analyzing', ?, ?)
   `).run(
     cfHandle,
     sessionData.problemName || 'Unknown',
-    JSON.stringify(sessionData.problemConfig || {}),
+    JSON.stringify(problemConfig),
     JSON.stringify(events),
     sessionData.finalCode || '',
-    Math.round(heuristics.totalTimeSec),
+    Math.round(bundle.duration_ms / 1000) || Math.round(heuristics.totalTimeSec),
     heuristics.compilationAttempts,
     heuristics.waCount,
     heuristics.tleCount,
-    heuristics.rewriteCount,
-    heuristics.hesitationCount,
-    JSON.stringify(heuristics.styleSignals)
+    bundle.rewrite_count || heuristics.rewriteCount,
+    bundle.hesitation_count || heuristics.hesitationCount,
+    JSON.stringify(heuristics.styleSignals),
+    JSON.stringify(bundle),
+    JSON.stringify(fingerprint)
   );
   const sessionId = sessionRow.lastInsertRowid;
 
-  // 4. Select API key
-  const keyInfo = selectKey(userProvidedKey);
-  if (!keyInfo) {
-    db.prepare(`UPDATE dna_sessions SET status = 'key_exhausted' WHERE id = ?`).run(sessionId);
-    return { error: 'All API keys exhausted for today. Try again tomorrow or add your own Gemini key.', sessionId };
+  let config = getLLMConfig(userProvidedKey);
+  let poolId = null;
+  let quotaRemaining = 10;
+  let llmSkipped = null;
+  if (!config) {
+    const keyInfo = selectKey(userProvidedKey);
+    if (keyInfo) {
+      config = { provider: 'gemini', apiKey: keyInfo.keyValue, model: process.env.GEMINI_MODEL || 'gemini-1.5-flash' };
+      poolId = keyInfo.poolId;
+    }
+  }
+  if (config && !userProvidedKey) {
+    const quota = checkAndDecrementQuota(cfHandle, null);
+    if (!quota.allowed) {
+      config = null;
+      poolId = null;
+      quotaRemaining = 0;
+      llmSkipped = 'quota_exceeded';
+    } else {
+      quotaRemaining = quota.remaining;
+    }
+  } else if (userProvidedKey) {
+    quotaRemaining = 999;
   }
 
-  // 5. Call Gemini Flash
-  let llmResult;
-  try {
-    const prompt = buildPrompt(sessionData, heuristics);
-    llmResult = await callGeminiFlash(keyInfo.keyValue, prompt);
-    incrementKeyUsage(keyInfo.poolId, llmResult.tokensUsed);
-  } catch (e) {
-    console.error('[DNA] Gemini call failed:', e.message);
-    db.prepare(`UPDATE dna_sessions SET status = 'llm_error' WHERE id = ?`).run(sessionId);
-    return { error: 'LLM call failed: ' + e.message, sessionId, heuristics };
+  let report = null;
+  let deterministic = true;
+  let provider = 'deterministic';
+  let model = 'deterministic-v1';
+  let tokensUsed = 0;
+  let planner = buildDeterministicPlanner(fingerprint);
+
+  if (config) {
+    const outcome = await runTwoStageSocratic({
+      fingerprint,
+      metrics: buildMetricsForLLM(bundle, fingerprint, matchedPassive),
+      handle: cfHandle,
+      config
+    });
+    if (outcome && !outcome.failed && outcome.report) {
+      report = outcome.report;
+      deterministic = false;
+      provider = outcome.provider || config.provider;
+      model = outcome.model || config.model;
+      tokensUsed = outcome.tokensUsed || 0;
+      planner = outcome.planner || planner;
+      incrementKeyUsage(poolId, tokensUsed);
+    } else if (outcome && outcome.planner) {
+      planner = outcome.planner;
+      tokensUsed = outcome.tokensUsed || 0;
+      incrementKeyUsage(poolId, tokensUsed);
+    }
   }
 
-  const report = llmResult.report;
+  if (!report) {
+    report = buildDeterministicReport(fingerprint, heuristics, bundle, matchedPassive);
+    report.root_cause = planner.root_cause;
+    report.socratic_question = planner.socratic_question;
+    report.micro_drill = planner.micro_drill;
+  }
+  report.fingerprint = fingerprint;
 
-  // 6. Save report
+  const storedPayload = {
+    ...report,
+    planner_hidden: planner,
+    deterministic,
+    provider,
+    llm_skipped: llmSkipped
+  };
+
   db.prepare(`
     INSERT INTO dna_reports (
       session_id, cf_handle, problem_name, style_summary, struggle_points,
-      pivot_analysis, growth_plan, dna_axes, raw_llm_response, tokens_used
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      pivot_analysis, growth_plan, dna_axes, raw_llm_response, llm_model, tokens_used,
+      fingerprint, socratic_question, micro_drill, provider, deterministic
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     sessionId,
     cfHandle,
@@ -449,23 +524,58 @@ async function analyzeDNASession(sessionData, userProvidedKey) {
     report.pivotAnalysis || '',
     JSON.stringify(report.growthPlan || []),
     JSON.stringify(heuristics.dnaAxes),
-    JSON.stringify(report),
-    llmResult.tokensUsed
+    JSON.stringify(storedPayload),
+    model,
+    tokensUsed,
+    JSON.stringify(fingerprint),
+    report.socratic_question || '',
+    report.micro_drill || '',
+    provider,
+    deterministic ? 1 : 0
   );
-
   db.prepare(`UPDATE dna_sessions SET status = 'analyzed' WHERE id = ?`).run(sessionId);
-
-  // 7. Update cumulative DNA profile
   updateDNAProfile(cfHandle, report, heuristics.dnaAxes);
+
+  let eloUpdates = [];
+  let upsolveScheduled = null;
+  try {
+    const meta = resolveProblemMeta(db, bundle);
+    const editorialUsed = (bundle.help_signals?.editorial_used || 0) > 0 ||
+      matchedPassive.some(e => /editorial|solution|peek|hint/i.test(String(e.event_type || '')));
+    eloUpdates = elo.updateTopicElo(
+      cfHandle,
+      meta.tags,
+      meta.rating || 1200,
+      bundle.final_verdict || 'UNKNOWN',
+      { editorialUsed, sessionId: `ext:${bundle.session_id}` }
+    );
+    upsolveScheduled = scheduleUpsolveAfterFail(db, bundle);
+  } catch (e) {
+    console.error('[DNA] Elo/upsolve update error:', e.message);
+  }
 
   return {
     sessionId,
+    deterministic,
+    provider,
+    model,
     report,
+    fingerprint,
     heuristics,
     dnaAxes: heuristics.dnaAxes,
-    quotaRemaining: quota.remaining,
-    styleSignals: heuristics.styleSignals
+    quotaRemaining,
+    styleSignals: heuristics.styleSignals,
+    socratic_question: report.socratic_question,
+    micro_drill: report.micro_drill,
+    eloUpdates,
+    upsolveScheduled,
+    llmSkipped
   };
 }
 
-module.exports = { initDNA, analyzeDNASession, analyzeSessionHeuristics };
+module.exports = {
+  initDNA,
+  analyzeDNASession,
+  analyzeSessionHeuristics,
+  buildDeterministicReport
+};

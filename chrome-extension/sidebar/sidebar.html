@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-mycpc-extension>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -50,6 +50,8 @@
       <div class="intel-lbl">Est. Time</div>
     </div>
   </div>
+
+  <div id="intel-status" class="intel-status" style="display:none"></div>
 
   <!-- GM Benchmark -->
   <div class="gm-bench" id="gm-bench" style="display:none">
@@ -107,6 +109,28 @@
   <div id="skip-advice" class="skip-advice" style="display:none"></div>
 </div>
 
+<!-- Theme Studio -->
+<div class="theme-studio" id="theme-studio">
+  <div class="section-label theme-studio-head">
+    <span>🎨 Theme Studio</span>
+    <button class="theme-toggle" id="themeToggle" type="button">Hide</button>
+  </div>
+  <div class="theme-controls" id="theme-controls">
+    <select class="theme-select" id="sbThemePreset" aria-label="Theme preset"></select>
+    <div class="theme-controls-row">
+      <label class="theme-color-label">Accent
+        <input type="color" id="sbThemeAccent" value="#38BDF8" aria-label="Custom accent color">
+      </label>
+      <button class="theme-reset" id="sbThemeReset" type="button">Reset</button>
+    </div>
+    <label class="theme-focus-label">
+      <input type="checkbox" id="sbFocusMode">
+      Focus Mode (Codeforces)
+    </label>
+    <div class="theme-hint" id="sbThemeSaved" aria-live="polite"></div>
+  </div>
+</div>
+
 <!-- DNA Score Bar (at bottom) -->
 <div class="dna-bar" id="dna-bar" style="display:none">
   <div class="dna-bar-title">Your DNA Scores</div>
@@ -114,6 +138,7 @@
 </div>
 
 <script src="../config.js"></script>
+<script src="../content/theme.js"></script>
 <script src="sidebar.js"></script>
 </body>
 </html>

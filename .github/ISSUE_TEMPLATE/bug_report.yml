@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a reproducible problem in myCPC.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug and which component is affected (backend, frontend, VS Code extension, Chrome extension, infra).
+      placeholder: A clear and concise description of the observed behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Provide the smallest steps needed to reproduce the issue.
+      placeholder: |
+        1. Start with ...
+        2. Open ...
+        3. Click ...
+        4. See error ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS, Node.js version, browser, and extension version or commit.
+      placeholder: |
+        OS:
+        Node.js:
+        Browser:
+        Extension / commit:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (sanitized)
+      description: Paste only sanitized logs. Remove credentials, cookies, API keys, tokens, handles if sensitive, and database dumps.
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy confirmation
+      description: Confirm you have removed sensitive data from this report.
+      options:
+        - label: I have sanitized logs, screenshots, and configuration, and included no secrets, cookies, API keys, or personal data.
+          required: true

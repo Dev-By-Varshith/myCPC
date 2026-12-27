@@ -1,16 +1,5 @@
 import { useRef, useEffect, useState } from 'react';
 
-const getCfColor = (rating) => {
-  if (!rating || rating < 1200) return '#4a4a5a';
-  if (rating < 1400) return '#2ecc71';
-  if (rating < 1600) return '#1abc9c';
-  if (rating < 1900) return '#3498db';
-  if (rating < 2100) return '#9b59b6';
-  if (rating < 2400) return '#e67e22';
-  if (rating < 2600) return '#e74c3c';
-  return '#c0392b';
-};
-
 const getCfColorBright = (rating) => {
   if (!rating || rating < 1200) return '#808080';
   if (rating < 1400) return '#00ff88';

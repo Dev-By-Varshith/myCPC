@@ -25,10 +25,11 @@ var __importStar = (this && this.__importStar) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ReportGenerator = void 0;
 const vscode = __importStar(require("vscode"));
+const env_1 = require("../env");
 const https = __importStar(require("https"));
 const http = __importStar(require("http"));
 function getBackend() {
-    return vscode.workspace.getConfiguration('mycpc').get('backendUrl') || 'http://localhost:3002';
+    return (0, env_1.getBackendUrl)();
 }
 function makeRequest(url, method, body) {
     return new Promise((resolve, reject) => {
@@ -73,6 +74,7 @@ class ReportGenerator {
             problemConfig: summary.problemConfig,
             sessionEvents: summary.events,
             finalCode: summary.finalCode,
+            telemetry: summary.telemetry,
             userGeminiKey: userGeminiKey || undefined
         });
         const url = new URL(`${backend}/api/dna/analyze`);

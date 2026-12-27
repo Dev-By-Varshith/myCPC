@@ -15,11 +15,14 @@ export interface HesitationPause {
 
 export interface SessionEvent {
   timestamp: number;
-  event: 'edit' | 'test_run' | 'test_result' | 'snapshot' | 'session_start';
+  event: 'edit' | 'test_run' | 'test_result' | 'snapshot' | 'session_start' | 'editorial_used' | 'hint_requested' | 'submit' | 'session_end';
   code_length?: number;
   diff_summary?: any[];
   verdict?: string;          // for test_result events
   problem_name?: string;     // for session_start
+  hintLevel?: number;
+  verdictLabel?: string;
+  [key: string]: any;
 }
 
 export interface SessionSummary {
@@ -131,7 +134,9 @@ export class SessionAnalyzer {
         lines.push(`${icon} ${minIn}m — ${e.verdict}`);
       });
 
-    lines.push(`🏁 AC — Problem Solved`);
+    const hasAC = events.some(e => e.event === 'test_result' && e.verdict === 'AC') ||
+      events.some(e => e.event === 'submit' && e.verdict === 'AC');
+    lines.push(hasAC ? `🏁 AC — Problem Solved` : `🏁 Session Ended`);
 
     return lines.join('\n');
   }

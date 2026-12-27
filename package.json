@@ -1,14 +1,22 @@
 {
-  "name": "cp-web-root",
-  "version": "1.0.0",
-  "description": "Root configuration for taking CP_WEB online",
+  "name": "mycpc",
+  "version": "0.1.0",
+  "description": "myCPC - local-first competitive programming cockpit",
   "main": "backend/server.js",
   "scripts": {
-    "postinstall": "cd backend && npm install",
-    "build": "cd backend && npm install",
-    "start": "cd backend && npm start"
+    "postinstall": "npm --prefix backend install && npm --prefix frontend install",
+    "dev": "concurrently -k -n backend,frontend -c cyan,magenta \"npm --prefix backend run dev\" \"npm --prefix frontend run dev\"",
+    "build": "npm --prefix frontend run build",
+    "start": "npm --prefix backend start",
+    "verify:extension": "npm --prefix extension run compile",
+    "verify:harness": "npm --prefix backend run verify:harness"
   },
   "engines": {
     "node": ">=20.0.0"
+  },
+  "private": true,
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "concurrently": "^9.1.2"
   }
 }

@@ -25,6 +25,7 @@ var __importStar = (this && this.__importStar) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ReportPanel = void 0;
 const vscode = __importStar(require("vscode"));
+const env_1 = require("../env");
 /**
  * ReportPanel
  *
@@ -193,7 +194,7 @@ class ReportPanel {
         </div>
       </div>
     `).join('');
-        const BACKEND_URL = vscode.workspace.getConfiguration('mycpc').get('backendUrl') || 'http://localhost:3002';
+        const BACKEND_URL = (0, env_1.getBackendUrl)();
         const dashboardUrl = BACKEND_URL.replace(':3002', ':5173') + '/dna';
         return `<!DOCTYPE html>
 <html lang="en">

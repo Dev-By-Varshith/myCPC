@@ -13,7 +13,7 @@ function cached(key) {
   } catch { return null; }
 }
 function cache(key, data) {
-  try { localStorage.setItem(key, JSON.stringify({ data, ts: Date.now() })); } catch {}
+  try { localStorage.setItem(key, JSON.stringify({ data, ts: Date.now() })); } catch { return null; }
 }
 
 async function cfFetch(endpoint) {
@@ -141,7 +141,7 @@ export async function findRisingStars(targetRank = 'grandmaster', count = 15) {
           });
         }
       }
-    } catch {}
+    } catch { void 0; }
     if (promoted.length >= count * 2) break;
   }
 
@@ -650,7 +650,7 @@ export async function findDynamicRivals(userHandle, onProgress) {
           candidateMap[ch.handle].contests++;
         }
       }
-    } catch {}
+    } catch { void 0; }
     onProgress?.(`Scanned ${Object.keys(candidateMap).length} candidates...`);
   }
 
@@ -705,14 +705,14 @@ export async function fetchDynamicCoachInsights(userHandle, onProgress) {
   if (c) return c;
 
   onProgress?.('Initializing Coach Engine...');
-  
+
   // A curated pool of elite GMs to ensure we sample actual top-tier data without hitting 10MB endpoints.
   const GM_POOL = ['tourist', 'jiangly', 'Benq', 'Radewoosh', 'Petr', 'Um_nik', 'ksun48', 'Maroonrk', 'apiad', 'amiya', 'Geothermal', 'ecnerwala'];
   // Select the top 2 GMs deterministically for this analysis run to avoid random data changes
   const selectedGms = GM_POOL.slice(0, 2);
 
   onProgress?.(`Analyzing real-time data for ${selectedGms.join(' & ')}...`);
-  
+
   let totalSolved = 0;
   let maxSolved = 0;
   let diffSum = 0;
@@ -721,17 +721,18 @@ export async function fetchDynamicCoachInsights(userHandle, onProgress) {
   let attemptsCount = 0;
   let cadenceSum = 0;
   const tagCounts = {};
+  const succeededGms = [];
 
   for (const gm of selectedGms) {
-    await sleep(400); // Respect API limits
+    await sleep(200); // Respect API limits
     try {
-      // Fetch their recent 4000 submissions to get a massive, highly accurate sample of their current form.
-      const subs = await cfFetch(`user.status?handle=${gm}&from=1&count=4000`);
-      
+      // Fetch recent 300 submissions for fast, responsive loading
+      const subs = await cfFetch(`user.status?handle=${encodeURIComponent(gm)}&from=1&count=300`);
+
       const solvedSet = new Set();
       const attemptMap = {};
       const times = [];
-      
+
       for (const s of subs) {
         const pid = `${s.problem.contestId}-${s.problem.index}`;
         attemptMap[pid] = (attemptMap[pid] || 0) + 1;
@@ -739,8 +740,8 @@ export async function fetchDynamicCoachInsights(userHandle, onProgress) {
           if (!solvedSet.has(pid)) {
             solvedSet.add(pid);
             if (s.problem.rating) {
-               diffSum += s.problem.rating;
-               diffCount++;
+              diffSum += s.problem.rating;
+              diffCount++;
             }
             (s.problem.tags || []).forEach(t => { tagCounts[t] = (tagCounts[t] || 0) + 1; });
             times.push(s.creationTimeSeconds);
@@ -752,53 +753,58 @@ export async function fetchDynamicCoachInsights(userHandle, onProgress) {
       maxSolved = Math.max(maxSolved, solvedSet.size);
 
       for (const pid of solvedSet) {
-         attemptsSum += attemptMap[pid];
-         attemptsCount++;
+        attemptsSum += attemptMap[pid];
+        attemptsCount++;
       }
 
       if (times.length > 2) {
-         times.sort((a,b) => a - b);
-         const days = (times[times.length-1] - times[0]) / 86400;
-         cadenceSum += (times.length / Math.max(1, days));
+        times.sort((a, b) => a - b);
+        const days = (times[times.length - 1] - times[0]) / 86400;
+        cadenceSum += (times.length / Math.max(1, days));
       }
+      succeededGms.push(gm);
     } catch (e) {
-      console.error(`Failed to fetch GM ${gm}`, e);
+      console.warn(`[Coach Analytics] Could not fetch live data for ${gm}:`, e.message);
     }
   }
 
-  // Calculate dynamic averages based on real-time fetched data
+  if (succeededGms.length === 0) {
+    throw new Error('Could not load live GM data from Codeforces');
+  }
+
+  // Calculate dynamic averages only from GMs whose live data was fetched.
   const gmStats = {
-    analyzedGms: selectedGms,
-    avgSolved: Math.round(totalSolved / selectedGms.length),
-    maxSolved: maxSolved,
-    avgDifficulty: diffCount > 0 ? Math.round(diffSum / diffCount) : 2540,
-    avgAttempts: attemptsCount > 0 ? (attemptsSum / attemptsCount).toFixed(2) : 1.42,
-    cadence: cadenceSum > 0 ? (cadenceSum / selectedGms.length).toFixed(1) + ' ACs / day' : '3.2 ACs / day',
-    avgTime2400: 'N/A', // Time data isn't readily available from this endpoint
+    analyzedGms: succeededGms,
+    avgSolved: Math.round(totalSolved / succeededGms.length),
+    maxSolved,
+    avgDifficulty: diffCount > 0 ? Math.round(diffSum / diffCount) : null,
+    avgAttempts: attemptsCount > 0 ? (attemptsSum / attemptsCount).toFixed(2) : null,
+    cadence: cadenceSum > 0 ? (cadenceSum / succeededGms.length).toFixed(1) + ' ACs / day' : null,
+    avgTime2400: 'N/A',
     tags: []
   };
 
-  const tagTotal = Object.values(tagCounts).reduce((a,b) => a+b, 0);
-  gmStats.tags = Object.entries(tagCounts)
-    .sort((a,b) => b[1] - a[1])
+  const tagTotal = Object.values(tagCounts).reduce((a, b) => a + b, 0);
+  gmStats.tags = tagTotal > 0 ? Object.entries(tagCounts)
+    .sort((a, b) => b[1] - a[1])
     .slice(0, 4)
-    .map(([name, count]) => ({ name, value: Math.round((count/tagTotal)*100) }));
+    .map(([name, count]) => ({ name, value: Math.round((count / tagTotal) * 100) })) : [];
 
   // If userHandle is provided, let's also fetch their basic info to create personalized coach feedback
   let userProfile = null;
   if (userHandle) {
-     onProgress?.(`Personalizing Coach Insights for ${userHandle}...`);
-     await sleep(300);
-     try {
-        const userInfo = await cfFetch(`user.info?handles=${userHandle}`);
-        userProfile = userInfo[0];
-     } catch(e) {}
+    onProgress?.(`Personalizing Coach Insights for ${userHandle}...`);
+    await sleep(200);
+    try {
+      const userInfo = await cfFetch(`user.info?handles=${userHandle}`);
+      userProfile = userInfo[0];
+    } catch { void 0; }
   }
 
   const result = {
-     gmStats,
-     userProfile,
-     generatedAt: Date.now()
+    gmStats,
+    userProfile,
+    generatedAt: Date.now()
   };
 
   cache(cacheKey, result);
@@ -807,9 +813,9 @@ export async function fetchDynamicCoachInsights(userHandle, onProgress) {
 }
 
 // ── Topic Mastery Gap Engine ──
-export async function getTopicMasteryGaps(userHandle, targetRank = 'grandmaster') {
+export async function getTopicMasteryGaps(userHandle) {
   const profile = await analyzeUser(userHandle);
-  
+
   // Baseline stats for a "typical" GM in various categories
   // These represent the average volume and difficulty solved by 2400+ rated users
   const GM_BASELINE = {
@@ -835,7 +841,7 @@ export async function getTopicMasteryGaps(userHandle, targetRank = 'grandmaster'
   for (const [tag, count] of allTags) {
     const userAvg = profile.avgRatingPerTag[tag] || 0;
     const baseline = GM_BASELINE[tag] || GM_BASELINE['default'];
-    
+
     // Calculate Mastery (0-100)
     // Formula: 60% weight on average rating gap, 40% weight on volume gap
     const ratingMastery = Math.min(100, (userAvg / baseline.avgR) * 100);
@@ -854,7 +860,7 @@ export async function getTopicMasteryGaps(userHandle, targetRank = 'grandmaster'
     });
   }
 
-  return { 
+  return {
     handle: userHandle,
     totalSolved: profile.totalSolved,
     masteryData: masteryData.sort((a, b) => a.mastery - b.mastery) // show weakest first

@@ -8,7 +8,5 @@ compatibility_date = "2024-02-08"
 binding = "TRACES_BUCKET"
 bucket_name = "mycpc-traces"
 
-[vars]
-# You will set the JWT secret securely in production using:
-# wrangler secret put JWT_SECRET
-JWT_SECRET = "dev-secret-key-change-in-prod"
+# JWT_SECRET is intentionally not stored in this file.
+# Configure it with: wrangler secret put JWT_SECRET

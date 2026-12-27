@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "myCPC — CP Companion V2",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "The smartest competitive programming assistant. Parses problems, sends to VS Code, shows your personal difficulty & solve-time predictions, and coaches you through live contests.",
   "author": "myCPC Team",
 
@@ -41,27 +41,27 @@
         "https://codeforces.com/gym/*/problem/*",
         "https://codeforces.com/contest/*"
       ],
-      "js": ["config.js", "content/codeforces.js"],
+      "js": ["config.js", "content/theme.js", "content/ui.js", "content/codeforces.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://atcoder.jp/contests/*/tasks/*"],
-      "js": ["config.js", "content/atcoder.js"],
+      "js": ["config.js", "content/theme.js", "content/ui.js", "content/atcoder.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://cses.fi/problemset/task/*"],
-      "js": ["config.js", "content/cses.js"],
+      "js": ["config.js", "content/theme.js", "content/ui.js", "content/cses.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://www.codechef.com/problems/*", "https://www.codechef.com/*/problems/*"],
-      "js": ["config.js", "content/codechef.js"],
+      "js": ["config.js", "content/theme.js", "content/ui.js", "content/codechef.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://open.kattis.com/problems/*"],
-      "js": ["config.js", "content/kattis.js"],
+      "js": ["config.js", "content/theme.js", "content/ui.js", "content/kattis.js"],
       "run_at": "document_idle"
     },
     {
@@ -72,7 +72,7 @@
         "https://codeforces.com/contest/*/problem/*",
         "https://codeforces.com/problemset/problem/*/*"
       ],
-      "js": ["config.js", "content/passive.js"],
+      "js": ["config.js", "content/theme.js", "content/ui.js", "content/passive.js"],
       "run_at": "document_idle"
     }
   ],

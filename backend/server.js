@@ -4,7 +4,7 @@
 // Run: node server.js
 
 'use strict';
-require('dotenv').config();
+require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const Fastify = require('fastify');
 const cors = require('@fastify/cors');
 const rateLimit = require('@fastify/rate-limit');
@@ -13,23 +13,27 @@ const Database = require('better-sqlite3');
 const cron = require('node-cron');
 const { WebSocketServer } = require('ws');
 const https = require('https');
+const http = require('http');
+const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
 puppeteer.use(StealthPlugin());
 
 let browserPromise = null;
 
-// ── Init ──────────────────────────────────────────────────────────────
 const app = Fastify({ logger: { level: 'warn' } });
 const DB_PATH = process.env.DATABASE_PATH || path.join(__dirname, 'antigravity.db');
+if (DB_PATH !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(DB_PATH)), { recursive: true });
 const db = new Database(DB_PATH);
 const PORT = process.env.PORT || 3002;
-const jwt = require('jsonwebtoken');
-const { generateCoachReport } = require('./coach_pipeline');
+const { initCoach, generateCoachReport } = require('./coach_pipeline');
 const { initDNA, analyzeDNASession } = require('./dna_pipeline');
-
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-key-change-in-prod';
+const { createCfClient } = require('./cf_client');
+const { initHarness, ingestHarnessSession, resolveProblemMeta, scheduleUpsolveAfterFail } = require('./harness');
+const elo = require('./elo_engine');
 
 // ── DB Schema ─────────────────────────────────────────────────────────
 db.exec(`
@@ -102,6 +106,61 @@ db.exec(`
     lc_handle TEXT,
     nvidia_key TEXT,
     goal_rank TEXT,
+    google_id TEXT,
+    avatar_url TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER,
+    started_at INTEGER,
+    ended_at INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS submissions_features (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cf_handle TEXT NOT NULL,
+    session_started_at INTEGER,
+    problem_id TEXT,
+    time_taken_sec INTEGER,
+    idle_gaps_count INTEGER,
+    max_idle_gap_sec INTEGER,
+    edit_churn_score REAL,
+    burst_submit_flag BOOLEAN,
+    stuck_switch_flag BOOLEAN,
+    verdict TEXT,
+    extracted_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS coach_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL UNIQUE,
+    headline TEXT,
+    highlight TEXT,
+    diagnosed_mistakes TEXT,
+    topic_trend TEXT,
+    socratic_question TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS coach_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT,
+    helpful BOOLEAN,
+    comment TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS passive_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cf_handle TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    url TEXT,
+    time_spent_ms INTEGER,
+    contest_id TEXT,
+    problem_index TEXT,
+    extra_data TEXT DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -164,12 +223,76 @@ db.exec(`
 `);
 
 // ── CORS ──────────────────────────────────────────────────────────────
+function ensureEnvSecret(name) {
+  const current = process.env[name];
+  if (current && current.length >= 32 && !/change|secret_here|dev-secret/i.test(current)) return current;
+  if (process.env.NODE_ENV === 'production') throw new Error(`${name} must be set in a valid .env file`);
+  const generated = crypto.randomBytes(48).toString('hex');
+  const envPath = path.join(__dirname, '.env');
+  let content = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+  const pattern = new RegExp(`^${name}=.*$`, 'm');
+  const line = `${name}=${generated}`;
+  content = pattern.test(content) ? content.replace(pattern, line) : (content.replace(/\s*$/, '') + '\n' + line + '\n');
+  fs.writeFileSync(envPath, content, 'utf8');
+  process.env[name] = generated;
+  return generated;
+}
+
+const JWT_SECRET = ensureEnvSecret('JWT_SECRET');
+const ADMIN_SECRET = ensureEnvSecret('ADMIN_SECRET');
+const CF_ENCRYPTION_KEY = ensureEnvSecret('CF_ENCRYPTION_KEY');
+
+function cryptoKey() {
+  return crypto.createHash('sha256').update(String(CF_ENCRYPTION_KEY)).digest();
+}
+
+function encryptSecret(plainText) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', cryptoKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptSecret(payload) {
+  if (!payload || !String(payload).startsWith('v1:')) return null;
+  const parts = String(payload).split(':');
+  if (parts.length !== 4) return null;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', cryptoKey(), Buffer.from(parts[1], 'hex'));
+    decipher.setAuthTag(Buffer.from(parts[2], 'hex'));
+    return Buffer.concat([decipher.update(Buffer.from(parts[3], 'hex')), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function saveUserSecret(userId, key, plainText) {
+  db.prepare(`
+    INSERT INTO user_kv (user_id, key, value, updated_at)
+    VALUES (?, ?, ?, datetime('now'))
+    ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+  `).run(userId, key, encryptSecret(String(plainText).trim()));
+}
+
+function readUserSecret(userId, key) {
+  const row = db.prepare(`SELECT value FROM user_kv WHERE user_id = ? AND key = ?`).get(userId, key);
+  if (!row?.value) return null;
+  if (String(row.value).startsWith('v1:')) return decryptSecret(row.value);
+  return String(row.value);
+}
+
+function getUserSecretByHandle(cfHandle, key) {
+  const userId = db.prepare(`SELECT id FROM users WHERE cf_handle = ? LIMIT 1`).get(cfHandle)?.id;
+  return userId ? readUserSecret(userId, key) : null;
+}
+
 const allowedOrigins = process.env.ALLOWED_ORIGINS
   ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim())
   : ['http://localhost:5173', 'http://localhost:5174'];
 
-app.register(cors, { 
-  origin: '*', 
+app.register(cors, {
+  origin: '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']
 });
 
@@ -180,20 +303,41 @@ app.register(rateLimit, {
 });
 
 // ── Auth & Users ──────────────────────────────────────────────────────
-const crypto = require('crypto');
 const { OAuth2Client } = require('google-auth-library');
 
-// IMPORTANT: Replace with your actual Google Client ID via .env
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '1074326183927-gmuoa3i3khl9jvhf322us5dq9o4r5eij.apps.googleusercontent.com';
-const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const googleClient = GOOGLE_CLIENT_ID ? new OAuth2Client(GOOGLE_CLIENT_ID) : null;
 
-function hashPw(pw) { return crypto.createHash('sha256').update(pw).digest('hex'); }
+const SCRYPT_KEYLEN = 64;
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(String(password), salt, SCRYPT_KEYLEN);
+  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+function verifyPassword(password, stored) {
+  if (!stored) return false;
+  if (String(stored).startsWith('scrypt$')) {
+    const parts = String(stored).split('$');
+    if (parts.length !== 3) return false;
+    const expected = Buffer.from(parts[2], 'hex');
+    const actual = crypto.scryptSync(String(password), Buffer.from(parts[1], 'hex'), expected.length);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  }
+  if (/^[a-f0-9]{64}$/i.test(String(stored))) {
+    const legacy = crypto.createHash('sha256').update(String(password)).digest();
+    const expected = Buffer.from(String(stored), 'hex');
+    return legacy.length === expected.length && crypto.timingSafeEqual(legacy, expected);
+  }
+  return false;
+}
 
 app.post('/api/auth/register', async (req) => {
   const { username, password } = req.body;
   if (!username || !password) return { error: 'Username and password required' };
   try {
-    const res = db.prepare(`INSERT INTO users (username, password) VALUES (?, ?)`).run(username, hashPw(password));
+    const res = db.prepare(`INSERT INTO users (username, password) VALUES (?, ?)`).run(username, hashPassword(password));
     return { success: true, userId: res.lastInsertRowid };
   } catch (e) {
     if (e.message.includes('UNIQUE')) return { error: 'Username already exists' };
@@ -203,8 +347,13 @@ app.post('/api/auth/register', async (req) => {
 
 app.post('/api/auth/login', async (req) => {
   const { username, password } = req.body;
-  const user = db.prepare(`SELECT id, username, cf_handle, lc_handle, nvidia_key, goal_rank FROM users WHERE username = ? AND password = ?`).get(username, hashPw(password));
-  if (!user) return { error: 'Invalid credentials' };
+  if (!username || !password) return { error: 'Username and password required' };
+  const row = db.prepare(`SELECT id, username, password, cf_handle, lc_handle, nvidia_key, goal_rank FROM users WHERE username = ?`).get(username);
+  if (!row || !verifyPassword(password, row.password)) return { error: 'Invalid credentials' };
+  if (!String(row.password).startsWith('scrypt$')) {
+    db.prepare(`UPDATE users SET password = ? WHERE id = ?`).run(hashPassword(password), row.id);
+  }
+  const { password: _password, ...user } = row;
   return { success: true, user };
 });
 
@@ -215,6 +364,38 @@ app.get('/api/coach/report/:sessionId', async (req) => {
     const report = await generateCoachReport(sessionId);
     return { success: true, report };
   } catch (e) {
+    const dna = db.prepare(`
+      SELECT ds.*, dr.fingerprint, dr.socratic_question, dr.micro_drill, dr.style_summary, dr.struggle_points
+      FROM dna_sessions ds
+      JOIN dna_reports dr ON dr.session_id = ds.id
+      WHERE ds.id = ?
+    `).get(sessionId);
+    if (dna) {
+      let telemetry = {};
+      let fingerprint = {};
+      let struggle = [];
+      try { telemetry = JSON.parse(dna.telemetry_json || '{}'); } catch { telemetry = {}; }
+      try { fingerprint = JSON.parse(dna.fingerprint || '{}'); } catch { fingerprint = {}; }
+      try { struggle = JSON.parse(dna.struggle_points || '[]'); } catch { struggle = []; }
+      const verdict = String(telemetry.final_verdict || 'UNKNOWN');
+      const isAC = ['AC', 'OK', 'ACCEPTED'].includes(verdict.toUpperCase());
+      return {
+        success: true,
+        report: {
+          session_id: dna.id,
+          source: 'dna',
+          headline: isAC ? 'Accepted solve — DNA analysis available' : `${verdict} — review session DNA`,
+          highlight: fingerprint.bottleneck_diagnosis || dna.style_summary || '',
+          diagnosed_mistakes: JSON.stringify(Array.isArray(struggle) ? struggle : []),
+          topic_trend: JSON.stringify({ tag: dna.problem_name || 'session', status: isAC ? 'Improving' : 'Needs review' }),
+          socratic_question: dna.socratic_question || '',
+          micro_drill: dna.micro_drill || '',
+          reflection: dna.reflection || '',
+          verdict,
+          is_ac: isAC
+        }
+      };
+    }
     return { error: e.message };
   }
 });
@@ -232,7 +413,7 @@ app.post('/api/coach/feedback', async (req) => {
         created_at TEXT DEFAULT (datetime('now'))
       )
     `).run();
-    
+
     db.prepare(`INSERT INTO coach_feedback (session_id, helpful, comment) VALUES (?, ?, ?)`).run(sessionId, helpful ? 1 : 0, comment || '');
     return { success: true };
   } catch (e) {
@@ -254,19 +435,23 @@ app.get('/api/community/leaderboard/:tag', async (req) => {
 // ── Phase 8: Human Coach Portal ───────────────────────────────────────
 app.get('/api/coach/students', async (req) => {
   try {
-    // Get all users with CF handles
-    const users = db.prepare(`SELECT id, cf_handle FROM users WHERE cf_handle IS NOT NULL AND cf_handle != ''`).all();
-    
+    // Get unique linked CF handles (multiple local accounts can link the same handle)
+    const users = db.prepare(`
+      SELECT MIN(id) as id, cf_handle FROM users
+      WHERE cf_handle IS NOT NULL AND cf_handle != ''
+      GROUP BY cf_handle ORDER BY MIN(id)
+    `).all();
+
     const students = users.map(u => {
       // Get archetype from user_kv
       const archetypeRow = db.prepare(`SELECT value FROM user_kv WHERE user_id = ? AND key = 'archetype'`).get(u.id);
-      
+
       // Get average Elo from skill_scores
       const eloRow = db.prepare(`SELECT AVG(elo_rating) as avg_elo FROM skill_scores WHERE cf_handle = ?`).get(u.cf_handle);
-      
+
       // Get weakest topic (lowest Elo)
       const weakestRow = db.prepare(`SELECT topic_tag, elo_rating FROM skill_scores WHERE cf_handle = ? ORDER BY elo_rating ASC LIMIT 1`).get(u.cf_handle);
-      
+
       return {
         cf_handle: u.cf_handle,
         archetype: archetypeRow ? archetypeRow.value : null,
@@ -274,7 +459,7 @@ app.get('/api/coach/students', async (req) => {
         weakness: weakestRow ? weakestRow.topic_tag : null
       };
     });
-    
+
     return { success: true, students };
   } catch (e) {
     return { error: e.message };
@@ -314,14 +499,13 @@ app.get('/api/upsolve/queue/:handle', async (req) => {
         )
       ORDER BY sf.extracted_at DESC
     `).all(handle, handle);
-    
-    const queue = failed.map(f => ({
-      problemId: f.problem_id,
-      verdict: f.verdict,
-      daysSince: f.days_since || 0,
-      status: (f.days_since || 0) >= 3 ? 'due' : 'learning'
-    }));
-    
+
+    const queue = failed.map(f => {
+      const days = f.days_since || 0;
+      const status = days >= 21 ? 'urgent' : days >= 7 ? 'due' : days >= 3 ? 'due' : 'learning';
+      return { problemId: f.problem_id, verdict: f.verdict, daysSince: days, status };
+    });
+
     return { success: true, queue };
   } catch (e) {
     return { error: e.message };
@@ -333,10 +517,10 @@ app.get('/api/user/latest-session/:handle', async (req) => {
   const { handle } = req.params;
   try {
     const session = db.prepare(`
-      SELECT s.id FROM sessions s
-      JOIN users u ON s.user_id = u.id
-      WHERE u.cf_handle = ?
-      ORDER BY s.started_at DESC LIMIT 1
+      SELECT id FROM dna_sessions
+      WHERE cf_handle = ?
+      ORDER BY (status = 'analyzed') DESC, id DESC
+      LIMIT 1
     `).get(handle);
     return { success: true, sessionId: session ? session.id : null };
   } catch (e) {
@@ -350,12 +534,12 @@ const verificationChallenges = new Map(); // In-memory cache: handle -> token
 app.post('/api/auth/challenge', async (req) => {
   const { handle } = req.body;
   if (!handle) return { error: 'CF handle required' };
-  
+
   const token = 'MyCPC-' + crypto.randomBytes(8).toString('hex');
   verificationChallenges.set(handle.toLowerCase(), token);
-  
-  return { 
-    success: true, 
+
+  return {
+    success: true,
     token,
     instructions: `Temporarily change your Codeforces 'First Name' to this token to verify ownership.`
   };
@@ -364,27 +548,27 @@ app.post('/api/auth/challenge', async (req) => {
 app.post('/api/auth/verify-cf', async (req) => {
   const { handle } = req.body;
   if (!handle) return { error: 'CF handle required' };
-  
+
   const lowerHandle = handle.toLowerCase();
   const expectedToken = verificationChallenges.get(lowerHandle);
-  
+
   if (!expectedToken) {
     return { error: 'No active challenge found. Request a new challenge token.' };
   }
-  
+
   try {
     const fetch = (await import('node-fetch')).default || require('node-fetch'); // or native fetch if Node 18+
     // Using native fetch in Node 20+
     const res = await globalThis.fetch(`https://codeforces.com/api/user.info?handles=${handle}`);
     const data = await res.json();
-    
+
     if (data.status !== 'OK') return { error: 'CF API error: ' + data.comment };
-    
+
     const userInfo = data.result[0];
     if (userInfo.firstName !== expectedToken) {
       return { error: `Verification failed. Found First Name: "${userInfo.firstName || ''}". Expected: "${expectedToken}"` };
     }
-    
+
     // Success! Ensure user exists in DB
     let user = db.prepare(`SELECT * FROM users WHERE cf_handle = ?`).get(handle);
     if (!user) {
@@ -393,13 +577,13 @@ app.post('/api/auth/verify-cf', async (req) => {
       const insert = db.prepare(`INSERT INTO users (username, password, cf_handle) VALUES (?, '', ?)`).run(safeUsername, handle);
       user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(insert.lastInsertRowid);
     }
-    
+
     // Issue JWT
     const sessionToken = jwt.sign({ userId: user.id, cfHandle: handle }, JWT_SECRET, { expiresIn: '30d' });
     verificationChallenges.delete(lowerHandle); // Clear challenge
-    
+
     return { success: true, sessionToken, user };
-    
+
   } catch (e) {
     return { error: 'Failed to verify with CF API: ' + e.message };
   }
@@ -414,8 +598,8 @@ app.post('/api/auth/google', async (req) => {
 
   try {
     // Safe migration: add columns if they don't exist
-    try { db.exec(`ALTER TABLE users ADD COLUMN google_id TEXT`); } catch (_) {}
-    try { db.exec(`ALTER TABLE users ADD COLUMN avatar_url TEXT`); } catch (_) {}
+    try { db.exec(`ALTER TABLE users ADD COLUMN google_id TEXT`); } catch (_) { }
+    try { db.exec(`ALTER TABLE users ADD COLUMN avatar_url TEXT`); } catch (_) { }
 
     // Upsert by google_id
     let user = db.prepare(
@@ -471,7 +655,7 @@ app.post('/api/users/:id/kv', async (req) => {
   const { id } = req.params;
   const { key, value } = req.body;
   if (!key) return { error: 'Missing key' };
-  
+
   db.prepare(`
     INSERT INTO user_kv (user_id, key, value, updated_at) 
     VALUES (?, ?, ?, datetime('now'))
@@ -489,47 +673,34 @@ app.get('/api/proxy', async (req, reply) => {
   try {
     if (!browserPromise) {
       // Use headless: true but with the saved user profile from setup_cf_auth!
-      browserPromise = puppeteer.launch({ 
-          headless: 'new', 
-          userDataDir: path.join(__dirname, 'cf_profile'),
-          args: ['--no-sandbox', '--disable-setuid-sandbox'] 
+      browserPromise = puppeteer.launch({
+        headless: 'new',
+        userDataDir: path.join(__dirname, 'cf_profile'),
+        args: ['--no-sandbox', '--disable-setuid-sandbox']
       });
     }
     const browser = await browserPromise;
     const page = await browser.newPage();
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    
+
     // Wait for the Cloudflare challenge to pass and the source code element to appear
     try {
       await page.waitForSelector('#program-source-text', { timeout: 30000 });
     } catch (e) {
       console.error("Selector timeout: ", e.message);
     }
-    
+
     const html = await page.content();
     await page.close();
     reply.type('text/html').send(html);
-  } catch(e) {
+  } catch (e) {
     reply.code(500).send({ error: e.message });
   }
 });
 
-// ── CF API helper ─────────────────────────────────────────────────────
+const cfClient = createCfClient({ cacheDb: db });
 function cfGet(endpoint) {
-  return new Promise((resolve, reject) => {
-    const url = `https://codeforces.com/api/${endpoint}`;
-    https.get(url, { headers: { 'User-Agent': 'AntiGravity/1.0' } }, (res) => {
-      let data = '';
-      res.on('data', c => data += c);
-      res.on('end', () => {
-        try {
-          const json = JSON.parse(data);
-          if (json.status !== 'OK') reject(new Error(json.comment || 'CF API Error'));
-          else resolve(json.result);
-        } catch (e) { reject(e); }
-      });
-    }).on('error', reject);
-  });
+  return cfClient.get(endpoint);
 }
 
 // ── Problem Sync (runs daily at 3am) ─────────────────────────────────
@@ -558,8 +729,11 @@ async function syncProblems() {
 syncProblems();
 cron.schedule('0 3 * * *', syncProblems);
 
-// Init DNA pipeline (creates tables, injects db)
+// Init DNA pipeline and analytics harness (creates tables, injects db)
 initDNA(db);
+initHarness(db);
+initCoach(db);
+elo.initElo(db);
 
 // ── User Solved Sync ──────────────────────────────────────────────────
 async function syncUserSolved(handle) {
@@ -619,25 +793,30 @@ app.get('/api/problems/tag-search', async (req) => {
 });
 
 // ── Upsolve Routes ────────────────────────────────────────────────────
+const UPSOLVE_INTERVALS_DAYS = [3, 7, 21];
+
 app.get('/api/upsolve/queue', async () => {
   const queue = db.prepare(`
     SELECT * FROM upsolve_problems
-    WHERE review_stage < 5 AND next_review_at <= datetime('now')
-    ORDER BY next_review_at ASC
+    WHERE review_stage < ? AND datetime(next_review_at) <= datetime('now')
+    ORDER BY datetime(next_review_at) ASC
     LIMIT 20
-  `).all();
-  return { queue: queue.map(p => ({ ...p, tags: JSON.parse(p.tags || '[]') })) };
+  `).all(UPSOLVE_INTERVALS_DAYS.length);
+  return { queue: queue.map(p => ({ ...p, tags: JSON.parse(p.tags || '[]') })), intervals_days: UPSOLVE_INTERVALS_DAYS };
 });
 
 app.get('/api/upsolve/all', async () => {
   const all = db.prepare(`SELECT * FROM upsolve_problems ORDER BY next_review_at ASC`).all();
-  return { problems: all.map(p => ({ ...p, tags: JSON.parse(p.tags || '[]') })) };
+  return {
+    problems: all.map(p => ({ ...p, tags: JSON.parse(p.tags || '[]') })),
+    intervals_days: UPSOLVE_INTERVALS_DAYS
+  };
 });
 
 app.post('/api/upsolve/add', async (req) => {
   const { contestId, index, name, rating, tags, triggerReason } = req.body;
   const id = `${contestId}-${index}`;
-  const nextReview = new Date(Date.now() + 3 * 86400000).toISOString();
+  const nextReview = new Date(Date.now() + UPSOLVE_INTERVALS_DAYS[0] * 86400000).toISOString();
   try {
     db.prepare(`
       INSERT OR IGNORE INTO upsolve_problems (id, contest_id, problem_index, problem_name, rating, tags, trigger_reason, review_stage, next_review_at)
@@ -649,26 +828,31 @@ app.post('/api/upsolve/add', async (req) => {
   }
 });
 
-const SR_INTERVALS = [0, 3, 7, 14, 30, 90];
 app.post('/api/upsolve/review', async (req) => {
-  const { id, outcome } = req.body; // outcome: 'pass' | 'fail'
+  const { id, outcome } = req.body;
   const p = db.prepare(`SELECT * FROM upsolve_problems WHERE id = ?`).get(id);
   if (!p) return { error: 'Not found' };
 
   const stageBefore = p.review_stage;
-  let stageAfter, nextReview;
+  let stageAfter, nextReview, graduated = false;
   if (outcome === 'pass') {
-    stageAfter = Math.min(stageBefore + 1, 5);
-    nextReview = new Date(Date.now() + SR_INTERVALS[stageAfter] * 86400000).toISOString();
+    stageAfter = stageBefore + 1;
+    if (stageAfter >= UPSOLVE_INTERVALS_DAYS.length) {
+      graduated = true;
+      stageAfter = UPSOLVE_INTERVALS_DAYS.length;
+      nextReview = '9999-12-31T00:00:00.000Z';
+    } else {
+      nextReview = new Date(Date.now() + UPSOLVE_INTERVALS_DAYS[stageAfter] * 86400000).toISOString();
+    }
     db.prepare(`UPDATE upsolve_problems SET review_stage=?, next_review_at=?, last_reviewed_at=datetime('now'), passed_count=passed_count+1 WHERE id=?`)
       .run(stageAfter, nextReview, id);
   } else {
-    stageAfter = 1;
-    nextReview = new Date(Date.now() + 3 * 86400000).toISOString();
-    db.prepare(`UPDATE upsolve_problems SET review_stage=1, next_review_at=?, last_reviewed_at=datetime('now'), failed_count=failed_count+1 WHERE id=?`)
+    stageAfter = 0;
+    nextReview = new Date(Date.now() + UPSOLVE_INTERVALS_DAYS[0] * 86400000).toISOString();
+    db.prepare(`UPDATE upsolve_problems SET review_stage=0, next_review_at=?, last_reviewed_at=datetime('now'), failed_count=failed_count+1 WHERE id=?`)
       .run(nextReview, id);
   }
-  return { id, stageBefore, stageAfter, nextReview, outcome };
+  return { id, stageBefore, stageAfter, nextReview, outcome, graduated, intervals_days: UPSOLVE_INTERVALS_DAYS };
 });
 
 // ── Tilt Detector ─────────────────────────────────────────────────────
@@ -779,7 +963,7 @@ app.get('/api/coach/weakness-profile', async (req) => {
 
 // ── LLM Socratic Coach ────────────────────────────────────────────────
 app.post('/api/coach/hint', async (req) => {
-  const { problemStatement, userCode, preflightTC, preflightApproach, hintLevel, prevHints, nvidiaKey } = req.body;
+  const { problemStatement, userCode, preflightTC, preflightApproach, statedHypothesis, hintLevel, prevHints, nvidiaKey } = req.body;
 
   if (!nvidiaKey) return { hint: null, error: 'No API key. Set your Nvidia NIM key in Settings.' };
 
@@ -796,6 +980,7 @@ STRICT RULES:
 My current code: ${userCode?.substring(0, 1200) || 'Not provided'}
 My stated approach: ${preflightApproach || 'Not provided'}
 My stated time complexity: ${preflightTC || 'Not provided'}
+My hypothesis/invariant before this nudge: ${String(statedHypothesis || 'Not provided').substring(0, 400)}
 Previous hints this session: ${JSON.stringify(prevHints || [])}
 Hint level: ${hintLevel}/3
 Give me exactly ONE Socratic question. Do NOT answer it.`;
@@ -848,7 +1033,7 @@ Give me exactly ONE Socratic question. Do NOT answer it.`;
 app.get('/api/upcoming-contests', async (req, reply) => {
   try {
     const data = await cfGet('contest.list?gym=false');
-    const upcoming = data.result
+    const upcoming = data
       .filter(c => c.phase === 'BEFORE')
       .slice(0, 8)
       .map(c => ({
@@ -873,20 +1058,18 @@ app.get('/api/user-contests/:handle', async (req, reply) => {
       cfGet(`user.rating?handle=${handle}`),
       cfGet(`user.status?handle=${handle}&from=1&count=500`)
     ]);
-    if (ratingData.status !== 'OK') return reply.code(400).send({ error: 'Handle not found' });
+    if (!Array.isArray(ratingData)) return reply.code(400).send({ error: 'Handle not found' });
 
     // Build set of solved problem ids
     const solved = new Set();
-    if (statusData.status === 'OK') {
-      statusData.result.forEach(sub => {
-        if (sub.verdict === 'OK') {
-          solved.add(`${sub.problem.contestId}-${sub.problem.index}`);
-        }
-      });
-    }
+    statusData.forEach(sub => {
+      if (sub.verdict === 'OK') {
+        solved.add(`${sub.problem.contestId}-${sub.problem.index}`);
+      }
+    });
 
     // Last N contests
-    const contests = ratingData.result.slice(-Number(limit)).reverse().map(c => ({
+    const contests = ratingData.slice(-Number(limit)).reverse().map(c => ({
       contestId: c.contestId,
       contestName: c.contestName,
       rank: c.rank,
@@ -906,15 +1089,14 @@ app.get('/api/contest-problems/:contestId', async (req, reply) => {
   const { contestId } = req.params;
   try {
     const data = await cfGet(`contest.standings?contestId=${contestId}&from=1&count=1&showUnofficial=false`);
-    if (data.status !== 'OK') return reply.code(400).send({ error: 'Contest not found' });
-    const problems = data.result.problems.map(p => ({
+    const problems = data.problems.map(p => ({
       index: p.index,
       name: p.name,
       rating: p.rating || null,
       tags: p.tags,
       contestId: p.contestId,
     }));
-    const contest = { id: data.result.contest.id, name: data.result.contest.name, durationSeconds: data.result.contest.durationSeconds };
+    const contest = { id: data.contest.id, name: data.contest.name, durationSeconds: data.contest.durationSeconds };
     return { contest, problems };
   } catch (e) {
     reply.code(500).send({ error: e.message });
@@ -930,21 +1112,19 @@ app.get('/api/recommend/:handle', async (req, reply) => {
       cfGet(`user.info?handles=${handle}`),
       cfGet(`user.status?handle=${handle}&from=1&count=1000`)
     ]);
-    if (infoData.status !== 'OK') return reply.code(400).send({ error: 'Handle not found' });
+    if (!Array.isArray(infoData) || !infoData.length) return reply.code(400).send({ error: 'Handle not found' });
 
-    const rating = infoData.result[0].rating || 1200;
+    const rating = infoData[0].rating || 1200;
     const solved = new Set();
     const tagFails = {};
 
-    if (statusData.status === 'OK') {
-      statusData.result.forEach(sub => {
-        if (sub.verdict === 'OK') {
-          solved.add(`${sub.problem.contestId}-${sub.problem.index}`);
-        } else if (sub.verdict === 'WRONG_ANSWER' || sub.verdict === 'TIME_LIMIT_EXCEEDED') {
-          (sub.problem.tags || []).forEach(t => { tagFails[t] = (tagFails[t] || 0) + 1; });
-        }
-      });
-    }
+    statusData.forEach(sub => {
+      if (sub.verdict === 'OK') {
+        solved.add(`${sub.problem.contestId}-${sub.problem.index}`);
+      } else if (sub.verdict === 'WRONG_ANSWER' || sub.verdict === 'TIME_LIMIT_EXCEEDED') {
+        (sub.problem.tags || []).forEach(t => { tagFails[t] = (tagFails[t] || 0) + 1; });
+      }
+    });
 
     // Find weak tags (most WA/TLE)
     const weakTags = Object.entries(tagFails).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t]) => t);
@@ -988,14 +1168,73 @@ app.get('/api/recommend/:handle', async (req, reply) => {
 
 // ── DNA Analysis Routes ──────────────────────────────────────────────────────
 
+// Analytics harness ingest (VS Code telemetry bundle + matched passive events)
+app.post('/api/harness/ingest', async (req, reply) => {
+  try {
+    const body = req.body || {};
+    const isEnvelope = body.session && typeof body.session === 'object' && !Array.isArray(body.session);
+    const rawBundle = isEnvelope ? body.session : body.bundle && typeof body.bundle === 'object' ? body.bundle : body;
+    const passiveEvents = Array.isArray(body.passive_events)
+      ? body.passive_events
+      : Array.isArray(body.passiveEvents)
+        ? body.passiveEvents
+        : Array.isArray(rawBundle.passive_events)
+          ? rawBundle.passive_events
+          : [];
+    const hasIdentity = rawBundle && (rawBundle.session_id || rawBundle.sessionId || rawBundle.problem_id || rawBundle.problemId || rawBundle.problem_name || rawBundle.problemName);
+    if (!hasIdentity) {
+      reply.code(400);
+      return { error: 'Telemetry bundle required' };
+    }
+    const result = ingestHarnessSession(db, rawBundle, passiveEvents);
+    const { bundle, fingerprint } = result;
+    const meta = resolveProblemMeta(db, bundle);
+    const editorialUsed = (bundle.help_signals?.editorial_used || 0) > 0 ||
+      result.passive_events.some(e => /editorial|solution|peek|hint/i.test(String(e.event_type || '')));
+    const eloUpdates = bundle.cf_handle && bundle.cf_handle !== 'unknown'
+      ? elo.updateTopicElo(bundle.cf_handle, meta.tags, meta.rating || 1200, bundle.final_verdict || 'UNKNOWN', {
+          editorialUsed,
+          sessionId: `ext:${bundle.session_id}`,
+          db
+        })
+      : [];
+    const upsolveScheduled = scheduleUpsolveAfterFail(db, bundle);
+    return {
+      success: true,
+      session_id: bundle.session_id,
+      fingerprint,
+      passive_events_inserted: result.passive_events_inserted,
+      passive_events_matched: result.passive_events_matched,
+      eloUpdates,
+      upsolveScheduled
+    };
+  } catch (e) {
+    console.error('[Harness Ingest] Error:', e.message);
+    reply.code(500);
+    return { success: false, error: e.message };
+  }
+});
+
 // Submit a session for analysis
 app.post('/api/dna/analyze', async (req) => {
-  const { cfHandle, problemName, problemConfig, sessionEvents, finalCode, userGeminiKey } = req.body;
+  const {
+    cfHandle, problemName, problemConfig, sessionEvents, finalCode,
+    userGeminiKey, telemetry, finalVerdict, passiveEvents, problemTags, problemRating, language
+  } = req.body;
   if (!cfHandle || !sessionEvents) return { error: 'cfHandle and sessionEvents required' };
   try {
+    const mergedConfig = {
+      ...(problemConfig || {}),
+      ...(Array.isArray(problemTags) && problemTags.length ? { tags: problemTags } : {}),
+      ...(problemRating !== undefined && problemRating !== null ? { rating: problemRating } : {})
+    };
+    const effectiveGeminiKey = userGeminiKey || getUserSecretByHandle(cfHandle, 'gemini_key');
     const result = await analyzeDNASession(
-      { cfHandle, problemName, problemConfig, sessionEvents, finalCode },
-      userGeminiKey || null
+      {
+        cfHandle, problemName, problemConfig: mergedConfig, sessionEvents, finalCode,
+        telemetry, finalVerdict, passiveEvents, language
+      },
+      effectiveGeminiKey || null
     );
     return result;
   } catch (e) {
@@ -1011,6 +1250,9 @@ app.get('/api/dna/report/:sessionId', async (req) => {
     const session = db.prepare(`SELECT * FROM dna_sessions WHERE id = ?`).get(sessionId);
     const report = db.prepare(`SELECT * FROM dna_reports WHERE session_id = ?`).get(sessionId);
     if (!report) return { error: 'Report not found' };
+    const fingerprint = JSON.parse(report.fingerprint || session?.fingerprint_json || '{}');
+    const rawResponse = JSON.parse(report.raw_llm_response || '{}');
+    if (rawResponse && typeof rawResponse === 'object') delete rawResponse.planner_hidden;
     return {
       success: true,
       session: {
@@ -1018,12 +1260,18 @@ app.get('/api/dna/report/:sessionId', async (req) => {
         style_signals: JSON.parse(session?.style_signals || '[]'),
         problem_config: JSON.parse(session?.problem_config || '{}')
       },
+      fingerprint,
       report: {
         ...report,
         struggle_points: JSON.parse(report.struggle_points || '[]'),
         growth_plan: JSON.parse(report.growth_plan || '[]'),
         dna_axes: JSON.parse(report.dna_axes || '{}'),
-        raw_llm_response: JSON.parse(report.raw_llm_response || '{}')
+        fingerprint,
+        raw_llm_response: rawResponse,
+        deterministic: Boolean(report.deterministic),
+        socratic_question: report.socratic_question || rawResponse?.socratic_question || '',
+        micro_drill: report.micro_drill || rawResponse?.micro_drill || '',
+        provider: report.provider || 'deterministic'
       }
     };
   } catch (e) { return { error: e.message }; }
@@ -1036,7 +1284,8 @@ app.get('/api/dna/history/:handle', async (req) => {
   try {
     const reports = db.prepare(`
       SELECT r.id, r.session_id, r.problem_name, r.style_summary, r.dna_axes,
-             r.generated_at, s.total_time_sec, s.wa_count, s.style_signals
+             r.fingerprint, r.socratic_question, r.micro_drill, r.provider, r.deterministic,
+             r.generated_at, s.total_time_sec, s.wa_count, s.style_signals, s.reflection
       FROM dna_reports r
       JOIN dna_sessions s ON r.session_id = s.id
       WHERE r.cf_handle = ?
@@ -1045,13 +1294,50 @@ app.get('/api/dna/history/:handle', async (req) => {
     `).all(handle, parseInt(limit));
     return {
       success: true,
-      history: reports.map(r => ({
-        ...r,
-        dna_axes: JSON.parse(r.dna_axes || '{}'),
-        style_signals: JSON.parse(r.style_signals || '[]')
-      }))
+      history: reports.map(r => {
+        let fingerprint = {};
+        try { fingerprint = JSON.parse(r.fingerprint || '{}'); } catch { fingerprint = {}; }
+        return {
+          ...r,
+          fingerprint,
+          deterministic: Boolean(r.deterministic),
+          provider: r.provider || 'deterministic',
+          dna_axes: JSON.parse(r.dna_axes || '{}'),
+          style_signals: JSON.parse(r.style_signals || '[]')
+        };
+      })
     };
   } catch (e) { return { error: e.message }; }
+});
+
+// Save a post-AC reflection (1-2 sentences) on an analyzed DNA session
+app.post('/api/dna/reflection/:sessionId', async (req, reply) => {
+  const { sessionId } = req.params;
+  const reflection = String(req.body?.reflection || '').trim();
+  if (reflection.length < 8) {
+    reply.code(400);
+    return { error: 'Reflection must be at least 8 characters.' };
+  }
+  if (reflection.length > 600) {
+    reply.code(400);
+    return { error: 'Reflection must be 600 characters or fewer.' };
+  }
+  const sentenceCount = reflection.split(/[.!?]+(?:\s+|$)/).filter(s => s.trim().length > 0).length;
+  if (sentenceCount > 2) {
+    reply.code(400);
+    return { error: 'Reflection must be 1-2 sentences.' };
+  }
+  try {
+    const session = db.prepare(`SELECT id FROM dna_sessions WHERE id = ? AND status = 'analyzed'`).get(sessionId);
+    if (!session) {
+      reply.code(404);
+      return { error: 'Analyzed DNA session not found.' };
+    }
+    db.prepare(`UPDATE dna_sessions SET reflection = ? WHERE id = ?`).run(reflection, sessionId);
+    return { success: true, sessionId: Number(sessionId), reflection };
+  } catch (e) {
+    return { error: e.message };
+  }
 });
 
 // Get cumulative DNA profile
@@ -1074,9 +1360,8 @@ app.get('/api/dna/profile/:handle', async (req) => {
 
 // Admin: Add Gemini API key to pool
 app.post('/api/dna/admin/add-key', async (req) => {
-  // TODO: protect with admin auth token in production
   const { keyValue, label, adminSecret } = req.body;
-  if (adminSecret !== (process.env.ADMIN_SECRET || 'mycpc-admin-2025')) {
+  if (adminSecret !== (ADMIN_SECRET)) {
     return { error: 'Unauthorized' };
   }
   if (!keyValue) return { error: 'keyValue required' };
@@ -1091,7 +1376,7 @@ app.post('/api/dna/admin/add-key', async (req) => {
 // Admin: View key pool status
 app.get('/api/dna/admin/keys', async (req) => {
   const { adminSecret } = req.query;
-  if (adminSecret !== (process.env.ADMIN_SECRET || 'mycpc-admin-2025')) return { error: 'Unauthorized' };
+  if (adminSecret !== (ADMIN_SECRET)) return { error: 'Unauthorized' };
   const keys = db.prepare(`
     SELECT id, label, requests_today, tokens_today, last_reset_date, is_active, added_at FROM api_key_pool
   `).all();
@@ -1104,12 +1389,7 @@ app.post('/api/dna/user-key', async (req) => {
   if (!cfHandle || !geminiKey) return { error: 'cfHandle and geminiKey required' };
   const userId = db.prepare(`SELECT id FROM users WHERE cf_handle = ? LIMIT 1`).get(cfHandle)?.id;
   if (!userId) return { error: 'User not found' };
-  // Store encrypted (basic XOR for now — in prod use proper encryption)
-  db.prepare(`
-    INSERT INTO user_kv (user_id, key, value, updated_at)
-    VALUES (?, 'gemini_key', ?, datetime('now'))
-    ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
-  `).run(userId, geminiKey);
+  saveUserSecret(userId, 'gemini_key', geminiKey);
   return { success: true };
 });
 
@@ -1121,9 +1401,7 @@ app.get('/api/dna/user-quota/:handle', async (req) => {
   const used = userId
     ? parseInt(db.prepare(`SELECT value FROM user_kv WHERE user_id = ? AND key = ?`).get(userId, monthKey)?.value || '0')
     : 0;
-  const hasByok = userId
-    ? !!db.prepare(`SELECT value FROM user_kv WHERE user_id = ? AND key = 'gemini_key'`).get(userId)
-    : false;
+  const hasByok = userId ? Boolean(readUserSecret(userId, 'gemini_key')) : false;
   return {
     success: true,
     used,
@@ -1133,36 +1411,43 @@ app.get('/api/dna/user-quota/:handle', async (req) => {
   };
 });
 
-// ── MISSING CRITICAL: Problem Intel ──────────────────────────────────────────
+// -- Problem Intel (GET + POST) ------------------------------------------------
 // Called by Chrome Extension content scripts + popup for personalized difficulty
-app.post('/api/dna/problem-intel', async (req) => {
-  const { cfHandle, contestId, problemIndex, timeLimit, judge } = req.body;
-  if (!cfHandle) return { error: 'cfHandle required' };
+async function handleProblemIntel(input = {}) {
+  const cfHandle = String(input.cfHandle || '').trim();
+  const rawContest = input.contestId;
+  const contestId = rawContest !== undefined && rawContest !== null && rawContest !== '' && Number.isFinite(Number(rawContest))
+    ? Number(rawContest)
+    : null;
+  const problemIndex = input.problemIndex ? String(input.problemIndex).toUpperCase() : null;
+  const judge = input.judge || 'Codeforces';
+  const timeLimit = Number.isFinite(Number(input.timeLimit)) && input.timeLimit !== '' && input.timeLimit !== null
+    ? Number(input.timeLimit)
+    : null;
+  if (!cfHandle) return { success: false, error: 'cfHandle required' };
 
   try {
-    // 1. Fetch CF problem rating from DB
-    const cfProblem = contestId && problemIndex
-      ? db.prepare(`SELECT rating, tags FROM cf_problems WHERE contest_id = ? AND problem_index = ?`).get(contestId, problemIndex)
+    const cfProblem = contestId !== null && problemIndex
+      ? db.prepare(`SELECT problem_name, rating, tags FROM cf_problems WHERE contest_id = ? AND problem_index = ?`).get(contestId, problemIndex)
       : null;
-
     const cfDifficulty = cfProblem?.rating || null;
     const topTags = cfProblem ? JSON.parse(cfProblem.tags || '[]').slice(0, 4) : [];
 
-    // 2. Get user's DNA profile for personalization
     const profile = db.prepare(`SELECT * FROM dna_profile WHERE cf_handle = ?`).get(cfHandle);
-    const speedScore = profile?.avg_speed_score || 50;
-    const accuracyScore = profile?.avg_accuracy_score || 50;
+    const hasProfile = Boolean(profile && Number(profile.total_sessions) > 0);
+    const speedScore = hasProfile ? Number(profile.avg_speed_score) : null;
+    const accuracyScore = hasProfile ? Number(profile.avg_accuracy_score) : null;
 
-    // 3. Get user's solved problems near this difficulty to calibrate personal difficulty
     let yourDifficulty = cfDifficulty;
     let predictedMinutes = null;
+    let predictionBasis = 'insufficient_data';
+
+    if (cfDifficulty && hasProfile) {
+      const skillFactor = ((speedScore + accuracyScore) / 2 - 50) / 50;
+      yourDifficulty = Math.round(cfDifficulty * (1 - skillFactor * 0.15));
+    }
 
     if (cfDifficulty) {
-      // Skill modifier: if user has high speed/accuracy, problem feels easier
-      const skillFactor = ((speedScore + accuracyScore) / 2 - 50) / 50; // -1 to +1
-      yourDifficulty = Math.round(cfDifficulty * (1 - skillFactor * 0.15));
-
-      // Predict solve time: average session time for similar-rated problems
       const similarSessions = db.prepare(`
         SELECT ds.total_time_sec FROM dna_sessions ds
         JOIN dna_reports dr ON ds.id = dr.session_id
@@ -1171,19 +1456,13 @@ app.post('/api/dna/problem-intel', async (req) => {
       `).all(cfHandle);
 
       if (similarSessions.length > 0) {
-        const avgSec = similarSessions.reduce((s, r) => s + r.total_time_sec, 0) / similarSessions.length;
-        // Scale by difficulty ratio
-        const diffRatio = cfDifficulty ? (yourDifficulty / cfDifficulty) : 1;
+        const avgSec = similarSessions.reduce((sum, r) => sum + r.total_time_sec, 0) / similarSessions.length;
+        const diffRatio = yourDifficulty && cfDifficulty ? (yourDifficulty / cfDifficulty) : 1;
         predictedMinutes = Math.max(5, Math.round((avgSec / 60) * diffRatio));
-      } else {
-        // Default prediction based on difficulty
-        predictedMinutes = cfDifficulty
-          ? Math.max(5, Math.round((cfDifficulty - 800) / 50) + 10)
-          : 30;
+        predictionBasis = 'personal_history';
       }
     }
 
-    // 4. Find similar solved problems
     const solvedSimilar = topTags.length > 0
       ? db.prepare(`
           SELECT DISTINCT p.contest_id, p.problem_index, p.problem_name, p.rating
@@ -1193,10 +1472,9 @@ app.post('/api/dna/problem-intel', async (req) => {
             AND p.rating IS NOT NULL
             AND p.contest_id != ?
           ORDER BY p.rating DESC LIMIT 5
-        `).all(cfHandle, contestId || 0)
+        `).all(cfHandle, contestId === null ? -1 : contestId)
       : [];
 
-    // 5. Find unsolved fill-gap problems
     const fillGapProblems = cfDifficulty
       ? db.prepare(`
           SELECT p.contest_id, p.problem_index, p.problem_name, p.rating, p.tags
@@ -1215,6 +1493,9 @@ app.post('/api/dna/problem-intel', async (req) => {
       cfDifficulty,
       yourDifficulty,
       predictedMinutes,
+      predictionBasis,
+      hasProfile,
+      problemName: cfProblem?.problem_name || null,
       topTags,
       solvedSimilar: solvedSimilar.map(p => ({
         id: `${p.contest_id}-${p.problem_index}`,
@@ -1229,51 +1510,64 @@ app.post('/api/dna/problem-intel', async (req) => {
         tags: JSON.parse(p.tags || '[]'),
         url: `https://codeforces.com/contest/${p.contest_id}/problem/${p.problem_index}`
       })),
-      gmBenchmarkMinutes: cfDifficulty ? Math.max(3, Math.round((cfDifficulty - 800) / 120) + 5) : null,
-      speedScore: Math.round(speedScore),
-      accuracyScore: Math.round(accuracyScore)
+      gmBenchmarkMinutes: null,
+      speedScore: speedScore === null ? null : Math.round(speedScore),
+      accuracyScore: accuracyScore === null ? null : Math.round(accuracyScore),
+      timeLimit,
+      judge
     };
   } catch (e) {
     console.error('[Problem Intel] Error:', e.message);
-    return { error: e.message };
+    return { success: false, error: e.message };
   }
-});
+}
 
-// ── Passive Event Ingestion ───────────────────────────────────────────────────
+app.get('/api/dna/problem-intel', async (req) => handleProblemIntel(req.query || {}));
+app.post('/api/dna/problem-intel', async (req) => handleProblemIntel(req.body || {}));
+
+// -- Passive Event Ingestion ---------------------------------------------------
 // Receives editorial opens, solution peeks, standings checks from Chrome extension
 app.post('/api/dna/passive-event', async (req) => {
-  const { cfHandle, eventType, url, timeSpentMs, timestamp, contestId, problemIndex, readTimeMs, author, checkCount } = req.body;
-  if (!cfHandle || !eventType) return { error: 'cfHandle and eventType required' };
+  const {
+    cfHandle, eventType, url, timeSpentMs, timestamp, contestId, problemIndex,
+    readTimeMs, author, checkCount, durationMs, sessionId, verdict, problemId
+  } = req.body || {};
+  if (!cfHandle || !eventType) return { success: false, error: 'cfHandle and eventType required' };
 
   try {
-    // Create passive_events table if not exists
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS passive_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        cf_handle TEXT NOT NULL,
-        event_type TEXT NOT NULL,
-        url TEXT,
-        time_spent_ms INTEGER,
-        contest_id TEXT,
-        problem_index TEXT,
-        extra_data TEXT DEFAULT '{}',
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      )
-    `);
-
+    let occurredAt = Date.now();
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
+      occurredAt = timestamp > 1e12 ? timestamp : timestamp > 1e9 ? timestamp * 1000 : Date.now();
+    } else if (timestamp) {
+      const parsed = Date.parse(timestamp);
+      if (!Number.isNaN(parsed)) occurredAt = parsed;
+    }
+    const elapsed = timeSpentMs ?? durationMs;
+    const spent = Number.isFinite(Number(elapsed)) ? Number(elapsed) : (Number.isFinite(Number(readTimeMs)) ? Number(readTimeMs) : null);
+    const extra = JSON.stringify({
+      author: author ?? null,
+      checkCount: checkCount ?? null,
+      readTimeMs: readTimeMs ?? null,
+      durationMs: durationMs ?? null,
+      timestamp: timestamp ?? null,
+      session_id: sessionId ?? null,
+      verdict: verdict ?? null,
+      problemId: problemId ?? null,
+      source: 'chrome-extension'
+    });
     db.prepare(`
-      INSERT INTO passive_events (cf_handle, event_type, url, time_spent_ms, contest_id, problem_index, extra_data)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO passive_events
+      (cf_handle, event_type, url, time_spent_ms, contest_id, problem_index, extra_data, session_id, occurred_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      cfHandle, eventType, url || null,
-      timeSpentMs || null,
-      contestId || null, problemIndex || null,
-      JSON.stringify({ author, checkCount, readTimeMs })
+      cfHandle, eventType, url || null, spent,
+      contestId === undefined || contestId === null || contestId === '' ? null : String(contestId),
+      problemIndex === undefined || problemIndex === null || problemIndex === '' ? null : String(problemIndex),
+      extra, sessionId || null, occurredAt
     );
-
     return { success: true };
   } catch (e) {
-    return { error: e.message };
+    return { success: false, error: e.message };
   }
 });
 
@@ -1292,20 +1586,23 @@ app.post('/api/auth/cf-credentials', async (req) => {
         jsessionid = excluded.jsessionid,
         csrf_token = excluded.csrf_token,
         synced_at = datetime('now')
-    `).run(cfHandle, jsessionid, csrfToken);
+    `).run(cfHandle, encryptSecret(jsessionid), encryptSecret(csrfToken));
     return { success: true, synced: true };
   } catch (e) {
     return { error: e.message };
   }
 });
 
-// Fetch stored CF credentials (used by VS Code extension for auto-submit)
+// Fetch stored CF credentials, decrypted in-memory for the authenticated extension
 app.get('/api/auth/cf-credentials/:handle', async (req) => {
   const { handle } = req.params;
   try {
     const creds = db.prepare(`SELECT jsessionid, csrf_token, synced_at FROM cf_credentials WHERE cf_handle = ?`).get(handle);
     if (!creds) return { error: 'No credentials stored for this handle' };
-    return { success: true, ...creds };
+    const jsessionid = decryptSecret(creds.jsessionid);
+    const csrfToken = decryptSecret(creds.csrf_token);
+    if (!jsessionid || !csrfToken) return { error: 'Stored credentials could not be decrypted. Re-sync them from the extension.' };
+    return { success: true, jsessionid, csrf_token: csrfToken, csrfToken, synced_at: creds.synced_at };
   } catch (e) {
     return { error: e.message };
   }
@@ -1426,7 +1723,7 @@ app.post('/api/achievements/check/:handle', async (req) => {
             `).run(handle, def.key, def.name, def.desc, session.id);
             if (inserted.changes > 0) newlyEarned.push({ key: def.key, name: def.name });
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
     return { success: true, newlyEarned };
@@ -1644,13 +1941,7 @@ app.post('/api/coach/chat', async (req) => {
   const { cfHandle, message, geminiKey } = req.body;
   if (!cfHandle || !message) return { error: 'cfHandle and message required' };
 
-  const apiKey = geminiKey || (() => {
-    const userId = db.prepare(`SELECT id FROM users WHERE cf_handle = ? LIMIT 1`).get(cfHandle)?.id;
-    if (userId) {
-      return db.prepare(`SELECT value FROM user_kv WHERE user_id = ? AND key = 'gemini_key'`).get(userId)?.value;
-    }
-    return null;
-  })();
+  const apiKey = geminiKey || getUserSecretByHandle(cfHandle, 'gemini_key');
 
   if (!apiKey) return { error: 'Gemini API key required. Add your BYOK key in settings.' };
 
@@ -1671,9 +1962,9 @@ app.post('/api/coach/chat', async (req) => {
 
   const contextStr = `
 User: ${cfHandle}
-DNA Profile: Speed=${Math.round(profile?.avg_speed_score||50)}, Accuracy=${Math.round(profile?.avg_accuracy_score||50)}, Resilience=${Math.round(profile?.avg_resilience_score||50)}, Total Sessions=${profile?.total_sessions||0}
+DNA Profile: Speed=${Math.round(profile?.avg_speed_score || 50)}, Accuracy=${Math.round(profile?.avg_accuracy_score || 50)}, Resilience=${Math.round(profile?.avg_resilience_score || 50)}, Total Sessions=${profile?.total_sessions || 0}
 Recent sessions (last 10):
-${recentSessions.map(s => `- ${s.problem_name}: ${Math.round((s.total_time_sec||0)/60)}min, ${s.wa_count||0} WAs. Style: ${s.style_summary||'N/A'}`).join('\n')}
+${recentSessions.map(s => `- ${s.problem_name}: ${Math.round((s.total_time_sec || 0) / 60)}min, ${s.wa_count || 0} WAs. Style: ${s.style_summary || 'N/A'}`).join('\n')}
 Weakest topics: ${weakTags.map(t => `${t.topic_tag}(Elo:${Math.round(t.elo_rating)})`).join(', ') || 'Not enough data yet'}
 `;
 
@@ -1729,7 +2020,7 @@ app.get('/api/dna/compare/:handle1/:handle2', async (req) => {
     let cfInfo2 = null;
     try {
       cfInfo2 = await cfGet(`user.info?handles=${handle2}`);
-    } catch (_) {}
+    } catch (_) { }
 
     const normalize = (p) => ({
       speed: Math.round(p?.avg_speed_score || 50),
@@ -1797,7 +2088,7 @@ app.get('/api/streaks/:handle', async (req) => {
     const allDates = [...dateSet].sort();
     for (let i = 0; i < allDates.length; i++) {
       if (i === 0) { tempStreak = 1; continue; }
-      const prev = new Date(allDates[i-1]);
+      const prev = new Date(allDates[i - 1]);
       const curr = new Date(allDates[i]);
       const diff = (curr - prev) / 86400000;
       if (diff === 1) { tempStreak++; }

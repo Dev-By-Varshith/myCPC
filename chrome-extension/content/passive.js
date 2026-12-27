@@ -1,129 +1,230 @@
-
-
-// content/passive.js — myCPC Passive Capture
-// Tracks: editorial opens, accepted code viewing, problem statement reading time, standings checks
-// All events are sent to backend to enrich the user's DNA profile
-
 (function () {
   'use strict';
 
-  const url = window.location.href;
-  const pageType = detectPageType(url);
+  const href = window.location.href;
+  const pageInfo = parseUrl(href);
+  const pageType = detectPageType(pageInfo);
   if (!pageType) return;
 
   const startTime = Date.now();
-  let eventFired  = false;
+  const sent = new Set();
 
-  function detectPageType(href) {
-    if (/codeforces\.com\/blog\/entry\/\d+/.test(href)) return 'editorial';
-    if (/codeforces\.com\/contest\/\d+\/submission\/\d+/.test(href)) return 'submission_view';
-    if (/codeforces\.com\/contest\/\d+\/standings/.test(href)) return 'standings_check';
-    if (/codeforces\.com\/(contest|problemset\/problem|gym)\/\d+\/(problem\/)?[A-Z0-9]+/i.test(href)) return 'problem_read';
+  function parseUrl(url) {
+    let m;
+    if ((m = url.match(/codeforces\.com\/blog\/entry\/(\d+)/i))) {
+      return { kind: 'editorial', entryId: m[1] };
+    }
+    if ((m = url.match(/codeforces\.com\/(?:contest|gym)\/(\d+)\/submission\/(\d+)/i))) {
+      return { kind: 'submission', contestId: m[1], submissionId: m[2] };
+    }
+    if ((m = url.match(/codeforces\.com\/contest\/(\d+)\/standings/i))) {
+      return { kind: 'standings', contestId: m[1] };
+    }
+    if ((m = url.match(/codeforces\.com\/(?:contest|gym)\/(\d+)\/problem\/([A-Z0-9]+)/i))) {
+      return { kind: 'problem', contestId: m[1], problemIndex: m[2].toUpperCase() };
+    }
+    if ((m = url.match(/codeforces\.com\/problemset\/problem\/(\d+)\/([A-Z0-9]+)/i))) {
+      return { kind: 'problem', contestId: m[1], problemIndex: m[2].toUpperCase() };
+    }
+    if ((m = url.match(/codeforces\.com\/contest\/(\d+)\/([A-Z][0-9]?)(?:[/?#]|$)/))) {
+      return { kind: 'problem', contestId: m[1], problemIndex: m[2].toUpperCase() };
+    }
+    return { kind: null };
+  }
+
+  function detectPageType(info) {
+    if (info.kind === 'editorial') return 'editorial';
+    if (info.kind === 'submission') return 'submission_view';
+    if (info.kind === 'standings') return 'standings_check';
+    if (info.kind === 'problem') return 'problem_read';
     return null;
   }
 
-  async function reportEvent(type, extra = {}) {
-    if (eventFired && type !== 'page_exit') return;
-    eventFired = true;
+  function storageGet(keys) {
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.get(keys, (data) => resolve(data || {}));
+      } catch {
+        resolve({});
+      }
+    });
+  }
 
-    const stored = await chrome.storage.local.get(['cfHandle', 'backendUrl']);
+  function storageSet(obj) {
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.set(obj, () => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  function currentProblemContext(stored) {
+    const p = stored.currentProblem;
+    const contestId = pageInfo.contestId ?? (p?.contestId ?? null);
+    let problemIndex = pageInfo.problemIndex ?? null;
+    if (!problemIndex && p && p.contestId !== undefined && String(p.contestId) === String(contestId)) {
+      problemIndex = p.problemIndex ?? null;
+    }
+    return { contestId, problemIndex };
+  }
+
+  async function reportEvent(type, extra = {}, dedupeKey = null) {
+    if (dedupeKey) {
+      if (sent.has(dedupeKey)) return;
+      sent.add(dedupeKey);
+    }
+    const stored = await storageGet(['cfHandle']);
     if (!stored.cfHandle) return;
-
     const payload = {
       cfHandle: stored.cfHandle,
       eventType: type,
-      url,
-      timeSpentMs: Date.now() - startTime,
+      url: href,
+      timeSpentMs: Math.max(0, Date.now() - startTime),
       timestamp: new Date().toISOString(),
       ...extra
     };
-
-    // Send to background for routing (avoids CORS issues in content scripts)
-    chrome.runtime.sendMessage({ type: 'PASSIVE_EVENT', payload }).catch(() => {});
+    try {
+      chrome.runtime.sendMessage({ type: 'PASSIVE_EVENT', payload }, () => { void chrome.runtime.lastError; });
+    } catch {}
   }
 
-  // ── Editorial opens ──────────────────────────────────────────────────────────
+  async function editorialContext() {
+    const stored = await storageGet(['currentProblem']);
+    const ctx = currentProblemContext(stored);
+    return {
+      contestId: ctx.contestId,
+      problemIndex: ctx.problemIndex,
+      problemId: ctx.contestId && ctx.problemIndex ? `${ctx.contestId}${ctx.problemIndex}` : null,
+      entryId: pageInfo.entryId
+    };
+  }
+
   if (pageType === 'editorial') {
-    // Fire after 3 seconds of reading (not just a click-through)
-    setTimeout(() => reportEvent('editorial_open', { url }), 3000);
+    setTimeout(async () => {
+      const ctx = await editorialContext();
+      reportEvent('editorial_open', ctx, 'editorial_open');
+    }, 3000);
 
-    // Report total read time on exit
-    window.addEventListener('beforeunload', () => {
-      reportEvent('editorial_exit', { durationMs: Date.now() - startTime });
+    let exitSent = false;
+    const sendExit = async () => {
+      if (exitSent) return;
+      const durationMs = Date.now() - startTime;
+      if (durationMs < 1000) return;
+      exitSent = true;
+      const ctx = await editorialContext();
+      reportEvent('editorial_exit', { ...ctx, durationMs }, 'editorial_exit');
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') sendExit();
     });
+    window.addEventListener('pagehide', sendExit);
   }
 
-  // ── Accepted solution viewing ────────────────────────────────────────────────
   if (pageType === 'submission_view') {
-    // Wait for the page to load the code
-    const observer = new MutationObserver(() => {
-      const codeEl = document.querySelector('#program-source-text, .source-code');
-      if (codeEl) {
-        observer.disconnect();
-        // Only report if they actually scroll into the code (not just checking verdict)
-        const io = new IntersectionObserver((entries) => {
-          if (entries[0].isIntersecting) {
-            io.disconnect();
-            // Extract whose submission it is
-            const authorEl = document.querySelector('.standings-table a, .contestant a, a[href^="/profile/"]');
-            const author = authorEl?.textContent?.trim() || '';
-            reportEvent('solution_peek', { author, url });
-          }
-        }, { threshold: 0.5 });
-        io.observe(codeEl);
-      }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-  }
+    let started = false;
+    const setupPeek = (codeEl) => {
+      if (started || !codeEl) return;
+      started = true;
+      const io = new IntersectionObserver(async (entries) => {
+        if (!entries[0].isIntersecting) return;
+        io.disconnect();
 
-  // ── Standings obsession ──────────────────────────────────────────────────────
-  if (pageType === 'standings_check') {
-    // Track repeated standings checks
-    chrome.storage.local.get(['standingsChecks', 'standingsContest'], (data) => {
-      const contestMatch = url.match(/contest\/(\d+)/);
-      const contestId = contestMatch?.[1] || '';
-      const prev = data.standingsChecks || {};
-      const key  = contestId;
+        const verdictEl = document.querySelector('.verdict-accepted, .verdict-rejected, .verdict, span.verdict');
+        const verdictText = verdictEl?.textContent?.trim() || '';
+        const accepted = Boolean(
+          document.querySelector('.verdict-accepted') ||
+          /accepted|ok/i.test(verdictText)
+        );
+        if (!accepted) return;
 
-      if (!prev[key]) prev[key] = { count: 0, firstAt: new Date().toISOString() };
-      prev[key].count++;
-      prev[key].lastAt = new Date().toISOString();
+        const authorEl = document.querySelector('.contestant a, .user a, a[href^="/profile/"]');
+        const author = authorEl?.textContent?.trim() || '';
+        const stored = await storageGet(['cfHandle', 'currentProblem']);
+        if (stored.cfHandle && author && author.toLowerCase() === stored.cfHandle.toLowerCase()) return;
 
-      chrome.storage.local.set({ standingsChecks: prev });
+        let contestId = pageInfo.contestId;
+        let problemIndex = null;
+        const problemLink = document.querySelector(`a[href*="/contest/${contestId}/problem/"], a[href*="/gym/${contestId}/problem/"], a[href*="/problemset/problem/"]`);
+        const linkHref = problemLink?.getAttribute('href') || '';
+        const lm = linkHref.match(/\/(?:contest|gym)\/(\d+)\/problem\/([A-Z0-9]+)/i) ||
+          linkHref.match(/\/problemset\/problem\/(\d+)\/([A-Z0-9]+)/i);
+        if (lm) {
+          contestId = contestId || lm[1];
+          problemIndex = lm[2].toUpperCase();
+        }
+        if (!problemIndex && stored.currentProblem && String(stored.currentProblem.contestId) === String(contestId)) {
+          problemIndex = stored.currentProblem.problemIndex || null;
+        }
 
-      if (prev[key].count >= 3) {
-        // Possible pressure/anxiety signal
-        reportEvent('standings_obsession', { contestId, checkCount: prev[key].count });
-      } else {
-        reportEvent('standings_check', { contestId });
-      }
-    });
-  }
+        const ctx = {
+          contestId,
+          problemIndex,
+          problemId: contestId && problemIndex ? `${contestId}${problemIndex}` : null,
+          author,
+          verdict: 'AC',
+          submissionId: pageInfo.submissionId
+        };
 
-  // ── Problem reading time ─────────────────────────────────────────────────────
-  if (pageType === 'problem_read') {
-    // Report how long they read before any code editor opens
-    // This is a signal for problem comprehension speed
-    const reportReadTime = () => {
-      const readTimeMs = Date.now() - startTime;
-      if (readTimeMs > 10000) { // Only report if >10s (actual reading)
-        chrome.storage.local.get(['currentProblem'], (data) => {
-          const p = data.currentProblem;
-          reportEvent('problem_read_time', {
-            readTimeMs,
-            contestId: p?.contestId,
-            problemIndex: p?.problemIndex
-          });
-        });
-      }
+        const delayMs = Math.max(0, 2000 - (Date.now() - startTime));
+        setTimeout(() => reportEvent('solution_peek', ctx, 'solution_peek'), delayMs);
+      }, { threshold: 0.5 });
+      io.observe(codeEl);
+      setTimeout(() => io.disconnect(), 30000);
     };
 
-    // Fire when user switches to another tab (went to code editor / IDE)
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) reportReadTime();
-    });
-
-    window.addEventListener('beforeunload', reportReadTime);
+    const existingCode = document.querySelector('#program-source-text, .source-code');
+    if (existingCode) {
+      setupPeek(existingCode);
+    } else {
+      const observer = new MutationObserver(() => {
+        const codeEl = document.querySelector('#program-source-text, .source-code');
+        if (codeEl) {
+          observer.disconnect();
+          setupPeek(codeEl);
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      setTimeout(() => observer.disconnect(), 20000);
+    }
   }
 
+  if (pageType === 'standings_check') {
+    (async () => {
+      const data = await storageGet(['standingsChecks']);
+      const contestId = pageInfo.contestId || '';
+      const prev = data.standingsChecks || {};
+      if (!prev[contestId]) prev[contestId] = { count: 0, firstAt: new Date().toISOString() };
+      prev[contestId].count += 1;
+      prev[contestId].lastAt = new Date().toISOString();
+      await storageSet({ standingsChecks: prev });
+      const count = prev[contestId].count;
+      const type = count >= 3 ? 'standings_obsession' : 'standings_check';
+      reportEvent(type, { contestId, problemIndex: null, checkCount: count, problemId: null }, `${type}_${contestId}`);
+    })();
+  }
+
+  if (pageType === 'problem_read') {
+    let reported = false;
+    const reportReadTime = async () => {
+      if (reported) return;
+      const readTimeMs = Date.now() - startTime;
+      if (readTimeMs < 10000) return;
+      reported = true;
+      const stored = await storageGet(['currentProblem']);
+      const ctx = currentProblemContext(stored);
+      const problemId = ctx.contestId && ctx.problemIndex ? `${ctx.contestId}${ctx.problemIndex}` : null;
+      reportEvent('problem_read_time', {
+        contestId: ctx.contestId,
+        problemIndex: ctx.problemIndex,
+        problemId,
+        readTimeMs
+      }, 'problem_read_time');
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') reportReadTime();
+    });
+    window.addEventListener('pagehide', reportReadTime);
+  }
 })();

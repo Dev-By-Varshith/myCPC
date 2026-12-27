@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react';
+import { useRef, useState, useEffect, useCallback } from 'react';
 import ForceGraph3D from 'react-force-graph-3d';
 import * as THREE from 'three';
 import { getTopicMasteryGaps } from './cfAnalytics';
@@ -79,7 +79,6 @@ export default function SkillTree3D({ onNodeClick, userHandle }) {
     let mounted = true;
     if (!userHandle) return;
 
-    setLoading(true);
     getTopicMasteryGaps(userHandle).then(info => {
       if (mounted) {
         setData(buildGraphDataFromMastery(info));

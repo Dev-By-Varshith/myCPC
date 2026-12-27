@@ -35,7 +35,7 @@ export class BugPatternTracker {
     try {
       const res = await fetch(`${this._backendUrl}/api/dna/history/${this._cfHandle}?limit=50`);
       if (!res.ok) return;
-      const data = await res.json();
+      const data: any = await res.json();
       const sessions = data.history || [];
 
       if (sessions.length < 5) return; // Need at least 5 sessions for patterns

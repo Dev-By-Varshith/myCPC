@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useRef } from 'react'
 import { useGoogleLogin } from '@react-oauth/google'
 import { 
   BarChart3, 
@@ -21,29 +21,29 @@ import {
 } from 'lucide-react'
 import MyCPCLogo from './MyCPCLogo'
 import './index.css'
-import { runFullAnalysis, saveGoals, loadGoals, generateDailyPlan, fetchAllTags, fetchProblemsByTags, fetchSolverRankBreakdown, RANK_TIERS, loadUserProfile, saveUserProfile, loadDailyProgress, saveDailyProgress, syncDailyProgress, findDynamicRivals, fetchRatingHistories, fetchDynamicCoachInsights } from './cfAnalytics'
-import { getDailyQueue, getAllTracked, addToSpacedRep, reviewProblem, removeFromSpacedRep, savePreFlight, getPreFlights, hasCompletedPreFlight, isTiltActive, triggerTilt, getTiltRemainingSeconds, getTodayCycle, setTodayCycle, updateCycleProblemStatus, getCycleHistory } from './spacedRep'
-import SkillTree3D from './SkillTree3D';
-import Heatmap3D from './Heatmap3D';
+import { runFullAnalysis, saveGoals, loadGoals, fetchAllTags, fetchProblemsByTags, fetchSolverRankBreakdown, loadUserProfile, saveUserProfile, loadDailyProgress, syncDailyProgress, findDynamicRivals, fetchRatingHistories, fetchDynamicCoachInsights } from './cfAnalytics'
+import { getDailyQueue, getAllTracked, reviewProblem, savePreFlight, hasCompletedPreFlight, isTiltActive, getTiltRemainingSeconds, getTodayCycle, setTodayCycle, updateCycleProblemStatus, getCycleHistory } from './spacedRep'
 import CoachReportView from './CoachReportView';
 import SkillGraph from './SkillGraph';
 import CommunityLeaderboard from './CommunityLeaderboard';
 import CoachPortal from './CoachPortal';
 import UpsolveQueue from './UpsolveQueue';
 import DNADashboard from './DNADashboard';
+import { GOOGLE_CLIENT_ID } from './googleAuth';
+import { validateHypothesis } from './reflection';
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3002';
+const SkillTree3D = lazy(() => import('./SkillTree3D'));
+const Heatmap3D = lazy(() => import('./Heatmap3D'));
 
 function App() {
   const [user, setUser] = useState(null);
-  const [isSpatialHome, setIsSpatialHome] = useState(true);
+  const [isSpatialHome, setIsSpatialHome] = useState(false);
   const [authUsername, setAuthUsername] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [isLoginMode, setIsLoginMode] = useState(true);
 
   const [activeView, setActiveView] = useState('command_center');
-  const [timeline, setTimeline] = useState([]);
-  const [loading, setLoading] = useState(true);
   const [codeModal, setCodeModal] = useState({ isOpen: false, code: '', handle: '', url: '' });
   const [searchQuery, setSearchQuery] = useState('1920B');
   const [isSearching, setIsSearching] = useState(false);
@@ -57,10 +57,6 @@ function App() {
   const [heatmapMode, setHeatmapMode] = useState('2d'); // '2d' | '3d'
   const [runRateData, setRunRateData] = useState({ monthExpected: 0, yearExpected: 0, yearlyData: [], monthCount: 0, yearCount: 0 });
   
-  // Palantir Analytics State
-  const [palantirData, setPalantirData] = useState(null);
-  const [palantirLoading, setPalantirLoading] = useState(false);
-
   // Topic Explorer State
   const [teAllTags, setTeAllTags] = useState([]);
   const [teTagInput, setTeTagInput] = useState('');
@@ -82,9 +78,9 @@ function App() {
   const [thProfile, setThProfile] = useState(loadUserProfile());
   const [thSetupMode, setThSetupMode] = useState(!loadUserProfile());
   const [thSetupHandle, setThSetupHandle] = useState('');
-  const [thSetupGoalRank, setThSetupGoalRank] = useState('candidate master');
-  const [thSetupDays, setThSetupDays] = useState(50);
-  const [thSetupDailyQ, setThSetupDailyQ] = useState(3);
+  const [thSetupGoalRank, setThSetupGoalRank] = useState(() => loadGoals().targetRank || 'candidate master');
+  const [thSetupDays, setThSetupDays] = useState(() => Number(loadGoals().days) || 50);
+  const [thSetupDailyQ, setThSetupDailyQ] = useState(() => Number(loadGoals().dailyQuota) || 3);
   const [thProgress, setThProgress] = useState(loadDailyProgress());
   const [thRivals, setThRivals] = useState(null);
   const [thRivalHistories, setThRivalHistories] = useState(null);
@@ -106,29 +102,28 @@ function App() {
   const srTimerRef = useRef(null);
 
   // ── NEW: Pre-Flight State ─────────────────────────────────────────────
-  const [pfProblem, setPfProblem] = useState(null);    // { id, name, rating, statement }
+  const [pfProblem] = useState(null);    // { id, name, rating, statement }
   const [pfTC, setPfTC] = useState('');
   const [pfSpace, setPfSpace] = useState('');
   const [pfEdgeCases, setPfEdgeCases] = useState('');
   const [pfApproach, setPfApproach] = useState('');
   const [pfDone, setPfDone] = useState(false);
-  const [pfSaved, setPfSaved] = useState(false);
+  const [, setPfSaved] = useState(false);
 
   // ── NEW: Tilt State ───────────────────────────────────────────────────
-  const [tiltActive, setTiltActive] = useState(false);
+  const [, setTiltActive] = useState(false);
   const [tiltRemaining, setTiltRemaining] = useState(0);
-  const [tiltHistory, setTiltHistory] = useState([]);
   const tiltRef = useRef(null);
 
   // ── NEW: Socratic Coach State ─────────────────────────────────────────
   const [coachProblemId, setCoachProblemId] = useState('');
   const [coachCode, setCoachCode] = useState('');
+  const [coachHypothesis, setCoachHypothesis] = useState('');
   const [coachHintLevel, setCoachHintLevel] = useState(1);
   const [coachHints, setCoachHints] = useState([]);
   const [coachLoading, setCoachLoading] = useState(false);
   const [coachNvidiaKey, setCoachNvidiaKey] = useState(() => localStorage.getItem('ag_nvidia_key') || '');
   const [coachWeakness, setCoachWeakness] = useState(null);
-  const [coachSession, setCoachSession] = useState(null);  // { sessionId, startedAt }
   // ── Crucible Adversarial Engine State ──────────────────────────────
   const [advStarGraph, setAdvStarGraph] = useState(false);
   const [advBamboo, setAdvBamboo] = useState(false);
@@ -138,10 +133,9 @@ function App() {
 
   // ── NEW: Training Cycle State ─────────────────────────────────────────
   const [cycleToday, setCycleToday] = useState(getTodayCycle());
-  const [cycleHistory, setCycleHistory] = useState(getCycleHistory(30));
-  const [cycleTimer, setCycleTimer] = useState(null);  // { problemIdx, secondsLeft, running }
-  const cycleTimerRef = useRef(null);
+  const [, setCycleHistory] = useState(getCycleHistory(30));
   const [backendHealth, setBackendHealth] = useState(null);
+  const [backendOffline, setBackendOffline] = useState(false);
 
   // ── DACE Complexity Analyzer State ──────────────────────────────────
   const [daceCode, setDaceCode] = useState('');
@@ -209,8 +203,6 @@ function App() {
   const [goldenLoading, setGoldenLoading] = useState(false);
 
 
-  const GM_REFS = ['tourist', 'jiangly', 'Benq'];
-
   // ── Loading screen sequence ────────────────────────────────────────
   useEffect(() => {
     const msgs = [
@@ -262,48 +254,40 @@ function App() {
   };
   const stopSRTimer = () => { if (srTimerRef.current) clearInterval(srTimerRef.current); };
 
-  // Cycle countdown timer
-  const startCycleTimer = (seconds, idx) => {
-    if (cycleTimerRef.current) clearInterval(cycleTimerRef.current);
-    setCycleTimer({ problemIdx: idx, secondsLeft: seconds, running: true });
-    cycleTimerRef.current = setInterval(() => {
-      setCycleTimer(prev => {
-        if (!prev || prev.secondsLeft <= 1) {
-          clearInterval(cycleTimerRef.current);
-          return { ...prev, secondsLeft: 0, running: false };
-        }
-        return { ...prev, secondsLeft: prev.secondsLeft - 1 };
-      });
-    }, 1000);
-  };
-
-  // On mount
-  const [_init] = useState(() => {
-    refreshSR();
-    // Check backend health
-    fetch(`${BACKEND}/api/health`).then(r => r.json()).then(setBackendHealth).catch(() => setBackendHealth(null));
-    // Fetch latest session ID for coach report
-    fetch(`${BACKEND}/api/user/latest-session/${cfHandle}`)
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    const healthTimer = setTimeout(() => controller.abort(), 3500);
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      refreshSR();
+      if (isTiltActive()) {
+        setTiltActive(true);
+        setTiltRemaining(getTiltRemainingSeconds());
+        startTiltTicker();
+      }
+    });
+    fetch(`${BACKEND}/api/health`, { signal: controller.signal })
       .then(r => r.json())
-      .then(data => { if (data.success && data.sessionId) setLatestSessionId(data.sessionId); })
-      .catch(() => {});
-    // Tilt init
-    if (isTiltActive()) { setTiltActive(true); setTiltRemaining(getTiltRemainingSeconds()); startTiltTicker(); }
-    return true;
-  });
-
-  // ── Handlers ──────────────────────────────────────────────────────────
-
-  // Start backend tilt polling for current handle
-  const startTiltPolling = async () => {
-    try {
-      await fetch(`${BACKEND}/api/tilt/start-polling`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ handle: cfHandle })
-      });
-      startTiltTicker();
-    } catch { console.error('Backend offline — tilt polling unavailable'); }
-  };
+      .then((data) => {
+        if (cancelled) return;
+        setBackendHealth(data);
+        setBackendOffline(!data || data.status !== 'OK');
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setBackendHealth(null);
+        setBackendOffline(true);
+      })
+      .finally(() => clearTimeout(healthTimer));
+    return () => {
+      cancelled = true;
+      clearTimeout(healthTimer);
+      controller.abort();
+      if (tiltRef.current) clearInterval(tiltRef.current);
+      if (srTimerRef.current) clearInterval(srTimerRef.current);
+    };
+  }, []);
 
   // SR: open a problem for review
   const openSRProblem = (id) => {
@@ -332,6 +316,8 @@ function App() {
   // Coach: get a hint from LLM via backend
   const getCoachHint = async () => {
     if (!coachNvidiaKey) { alert('Enter your Nvidia NIM API key in the Coach panel first.'); return; }
+    const hypothesisCheck = validateHypothesis(coachHypothesis);
+    if (!hypothesisCheck.ok) { alert(hypothesisCheck.error); return; }
     setCoachLoading(true);
     try {
       const res = await fetch(`${BACKEND}/api/coach/hint`, {
@@ -341,6 +327,7 @@ function App() {
           userCode: coachCode,
           preflightTC: pfTC,
           preflightApproach: pfApproach,
+          statedHypothesis: hypothesisCheck.value,
           hintLevel: coachHintLevel,
           prevHints: coachHints,
           nvidiaKey: coachNvidiaKey,
@@ -385,32 +372,22 @@ function App() {
           status: 'pending',
           timerSec: type === 'volume' ? 600 : 7200,
         }));
-      } catch {}
+      } catch { void 0; }
     }
     const cycle = setTodayCycle(type, problems);
     setCycleToday(cycle);
     setCycleHistory(getCycleHistory(30));
   };
 
-  const fetchPalantirData = async () => {
-    setPalantirLoading(true);
-    try {
-      const pData = await runFullAnalysis(cfHandle, rankMeta.targetRating);
-      setPalantirData(pData);
-    } catch (e) {
-      console.error(e);
-    }
-    setPalantirLoading(false);
-  };
-
   const handleLoadDynamicCoach = async () => {
     setGmCoachLoading(true);
+    setGmCoachStatus('Initializing Coach Engine...');
     try {
       const data = await fetchDynamicCoachInsights(cfHandle, msg => setGmCoachStatus(msg));
       setGmCoachData(data);
     } catch(e) {
       console.error(e);
-      setGmCoachStatus('Failed to load dynamic insights.');
+      setGmCoachStatus('Failed to load live GM insights: ' + (e.message || 'Codeforces API unavailable'));
     }
     setGmCoachLoading(false);
   };
@@ -430,13 +407,19 @@ function App() {
     return '#aa0000';
   };
 
-  const fetchUserProfile = async () => {
+  const fetchUserProfile = async (handleOverride) => {
+    const handle = String(handleOverride ?? cfHandle ?? '').trim();
+    if (!handle) {
+      setProfile(prev => ({ ...prev, loading: false }));
+      return;
+    }
     setProfile(prev => ({ ...prev, loading: true }));
     try {
+      const encodedHandle = encodeURIComponent(handle);
       const [infoRes, statusRes, ratingRes] = await Promise.all([
-        fetch(`https://codeforces.com/api/user.info?handles=${cfHandle}`),
-        fetch(`https://codeforces.com/api/user.status?handle=${cfHandle}`),
-        fetch(`https://codeforces.com/api/user.rating?handle=${cfHandle}`)
+        fetch(`https://codeforces.com/api/user.info?handles=${encodedHandle}`),
+        fetch(`https://codeforces.com/api/user.status?handle=${encodedHandle}`),
+        fetch(`https://codeforces.com/api/user.rating?handle=${encodedHandle}`)
       ]);
       const infoData = await infoRes.json();
       const statusData = await statusRes.json();
@@ -524,13 +507,44 @@ function App() {
   const [solutions, setSolutions] = useState([]);
 
   useEffect(() => {
-    fetchUserProfile();
-    setLoading(false);
-  }, []);
+    let cancelled = false;
+    if (activeView === 'code_explorer' && cfHandle && !gmCoachData && !gmCoachLoading) {
+      Promise.resolve().then(() => { if (!cancelled) handleLoadDynamicCoach(); });
+    }
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeView, cfHandle]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (activeView === 'golden_path' && cfHandle && goldenProblems.length === 0 && !goldenLoading) {
+      Promise.resolve().then(() => {
+        if (cancelled) return;
+        setGoldenLoading(true);
+        fetch(`${BACKEND}/api/recommend/${encodeURIComponent(cfHandle)}?count=20`)
+          .then(r => r.json())
+          .then((data) => { if (!cancelled && Array.isArray(data)) setGoldenProblems(data); })
+          .catch(() => {})
+          .finally(() => { if (!cancelled) setGoldenLoading(false); });
+      });
+    }
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeView, cfHandle]);
+
+  useEffect(() => {
+    if (!cfHandle) return undefined;
+    let cancelled = false;
+    fetch(`${BACKEND}/api/user/latest-session/${encodeURIComponent(cfHandle)}`)
+      .then(r => r.json())
+      .then((data) => { if (!cancelled) setLatestSessionId(data?.success ? data.sessionId : null); })
+      .catch(() => { if (!cancelled) setLatestSessionId(null); });
+    return () => { cancelled = true; };
+  }, [cfHandle]);
 
   const renderSidebar = () => (
-    <aside className="sidebar">
-      <div className="sidebar-brand" onClick={() => setIsSpatialHome(true)} style={{ cursor: 'pointer' }}>
+    <aside className="sidebar" onClick={() => setIsSpatialHome(false)}>
+      <div className="sidebar-brand" onClick={(e) => { e.stopPropagation(); setIsSpatialHome(true); }} style={{ cursor: 'pointer' }}>
         <MyCPCLogo size="sm" />
         <div>
           <div className="sidebar-brand-name">myCPC</div>
@@ -539,10 +553,10 @@ function App() {
       </div>
 
       <div className="sidebar-section-label">Main</div>
-      <div className="nav-item" onClick={() => setIsSpatialHome(true)}>
+      <div className={`nav-item ${isSpatialHome ? 'active' : ''}`} onClick={(e) => { e.stopPropagation(); setIsSpatialHome(true); }}>
         <BarChart3 size={14} /> Home
       </div>
-      <div className={`nav-item ${activeView === 'command_center' ? 'active' : ''}`} onClick={() => setActiveView('command_center')}>
+      <div className={`nav-item ${!isSpatialHome && activeView === 'command_center' ? 'active' : ''}`} onClick={() => setActiveView('command_center')}>
         <Activity size={14} /> Command Center
       </div>
 
@@ -735,7 +749,7 @@ function App() {
                 </div>
                 
                 <div style={{ flexGrow: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                   {cycleToday.problems.map((p, idx) => (
+                   {cycleToday.problems.map((p) => (
                      <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px', background: p.status === 'passed' ? 'rgba(0, 255, 136, 0.1)' : 'var(--bg-code)', border: '1px solid var(--border)', borderRadius: '4px' }}>
                        <span className="text-mono text-micro text-primary" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '120px' }}>{p.id}</span>
                        {p.status === 'passed' ? (
@@ -761,7 +775,7 @@ function App() {
       </div>
 
       {/* ── Phase 5 Dashboard Extensions ── */}
-      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '20px', marginBottom: '20px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '20px', gridColumn: 'span 3' }}>
           <CoachReportView sessionId={latestSessionId} />
           <SkillGraph cfHandle={cfHandle} />
       </div>
@@ -839,7 +853,9 @@ function App() {
           </div>
         </>
         ) : (
-          <Heatmap3D heatmap={heatmap} />
+          <Suspense fallback={<div className="text-mono text-sm text-muted" style={{ padding: 28, textAlign: 'center' }}>Loading 3D heatmap...</div>}>
+            <Heatmap3D heatmap={heatmap} />
+          </Suspense>
         )}
       </div>
 
@@ -1045,7 +1061,10 @@ function App() {
                       <td className="text-mono" style={{ color: getCfColor(p.rating) }}>{p.rating}</td>
                       <td className="text-mono text-secondary">Stage {p.reviewStage}/5 <span style={{ color: p.failedCount > 0 ? 'var(--icpc-red)' : 'inherit' }}>(Fails: {p.failedCount})</span></td>
                       <td>
+                        {
+                        /* eslint-disable-next-line react-hooks/refs */
                         <button className="btn-cf-outline" onClick={() => openSRProblem(p.id)} style={{ padding: '4px 8px', fontSize: '11px' }}>REVIEW</button>
+                      }
                       </td>
                     </tr>
                   ))}
@@ -1087,6 +1106,7 @@ function App() {
     );
   };
   const renderCrucible = () => {
+    const hypothesisCheck = validateHypothesis(coachHypothesis);
     return (
       <div className="cf-card" style={{ height: '100%', display: 'flex', flexDirection: 'column', padding: '20px' }}>
          <h2 className="text-lg text-primary" style={{ marginBottom: '16px', letterSpacing: '-0.02em' }}>
@@ -1100,10 +1120,26 @@ function App() {
          <div style={{ display: 'flex', gap: '20px', flexGrow: 1, overflow: 'hidden' }}>
             {/* Left side: Code & Approach */}
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '12px' }}>
-               <textarea className="text-mono text-sm" placeholder="Paste your current code here..." value={coachCode} onChange={e => setCoachCode(e.target.value)} style={{ flex: 2, background: 'var(--bg-code)', border: '1px solid var(--border)', padding: '12px', color: 'var(--text-dark)', resize: 'none' }} />
-               <textarea className="text-mono text-sm" placeholder="Explain your approach (what is failing?)..." value={pfApproach} onChange={e => setPfApproach(e.target.value)} style={{ flex: 1, background: 'var(--bg-code)', border: '1px solid var(--border)', padding: '12px', color: 'var(--text-dark)', resize: 'none' }} />
-               <button onClick={getCoachHint} disabled={coachLoading} style={{ padding: '16px', background: 'var(--icpc-blue)', color: '#000', fontWeight: 'bold', border: 'none', borderRadius: '4px', cursor: coachLoading ? 'wait' : 'pointer' }}>
-                 {coachLoading ? 'ANALYZING...' : `REQUEST HINT LEVEL ${coachHintLevel}/3`}
+               <textarea className="text-mono text-sm" placeholder="Paste your current code here..." value={coachCode} onChange={e => setCoachCode(e.target.value)} style={{ flex: 2, minHeight: '110px', background: 'var(--bg-code)', border: '1px solid var(--border)', padding: '12px', color: 'var(--text-dark)', resize: 'none' }} />
+               <textarea className="text-mono text-sm" placeholder="Explain your approach (what is failing?)..." value={pfApproach} onChange={e => setPfApproach(e.target.value)} style={{ flex: 1, minHeight: '64px', background: 'var(--bg-code)', border: '1px solid var(--border)', padding: '12px', color: 'var(--text-dark)', resize: 'none' }} />
+               <div>
+                  <label htmlFor="coach-hypothesis" className="text-micro text-secondary" style={{ display: 'block', marginBottom: '6px' }}>THINK FIRST — HYPOTHESIS / INVARIANT (1-2 SENTENCES, REQUIRED)</label>
+                  <textarea
+                    id="coach-hypothesis"
+                    className="text-mono text-sm"
+                    placeholder="Before I ask for a nudge: I believe the invariant is ... because ..."
+                    value={coachHypothesis}
+                    onChange={e => setCoachHypothesis(e.target.value)}
+                    style={{ width: '100%', minHeight: '64px', background: 'var(--bg-code)', border: `1px solid ${coachHypothesis.trim() && !hypothesisCheck.ok ? 'var(--icpc-red)' : 'var(--border)'}`, padding: '12px', color: 'var(--text-dark)', resize: 'vertical' }}
+                  />
+                  <div className="text-mono text-micro" style={{ marginTop: '6px', color: coachHypothesis.trim() && !hypothesisCheck.ok ? 'var(--icpc-red)' : 'var(--text-muted)' }}>
+                    {coachHypothesis.trim()
+                      ? (hypothesisCheck.ok ? 'Think step complete. You can request a Socratic nudge.' : hypothesisCheck.error)
+                      : 'State a 1-2 sentence hypothesis/invariant before the Socratic nudge unlocks.'}
+                  </div>
+               </div>
+               <button onClick={getCoachHint} disabled={coachLoading || !hypothesisCheck.ok} style={{ padding: '16px', background: hypothesisCheck.ok ? 'var(--icpc-blue)' : 'var(--bg-code)', color: hypothesisCheck.ok ? '#000' : 'var(--text-muted)', fontWeight: 'bold', border: '1px solid var(--border)', borderRadius: '4px', cursor: coachLoading ? 'wait' : (hypothesisCheck.ok ? 'pointer' : 'not-allowed'), opacity: hypothesisCheck.ok ? 1 : 0.75 }}>
+                 {coachLoading ? 'ANALYZING...' : (hypothesisCheck.ok ? `REQUEST HINT LEVEL ${coachHintLevel}/3` : `STATE HYPOTHESIS TO UNLOCK HINT ${coachHintLevel}/3`)}
                </button>
                
                {/* Adversarial Edge-Case Engine */}
@@ -1169,7 +1205,7 @@ function App() {
         const r = await fetch(`${BACKEND}/api/recommend/${cfHandle}?count=20`);
         const d = await r.json();
         if (Array.isArray(d)) setGoldenProblems(d);
-      } catch { }
+      } catch { void 0; }
       setGoldenLoading(false);
     };
 
@@ -1202,9 +1238,8 @@ function App() {
               <tr>
                 <th>PROBLEM ID / NAME</th>
                 <th>RATING</th>
-                <th>COHORT OVERLAP</th>
-                <th>AVG ATTEMPTS</th>
-                <th></th>
+                <th>TAGS</th>
+                <th>ACTION</th>
               </tr>
             </thead>
             <tbody>
@@ -1242,14 +1277,29 @@ function App() {
   const renderCodeExplorer = () => {
     // Show a loading/empty state instead of fake static data if gmCoachData isn't loaded yet.
     if (!gmCoachData) {
+      const failed = !gmCoachLoading && gmCoachStatus && !gmCoachStatus.startsWith('Analyzing') && !gmCoachStatus.startsWith('Initializing');
       return (
-        <div style={{ padding: '60px', textAlign: 'center', color: 'var(--text-muted)' }}>
-          <div style={{ fontSize: '36px', marginBottom: '12px' }}>⏳</div>
-          <p className="text-mono text-sm">Loading GM global analytics...</p>
+        <div className="cf-card" style={{ padding: '60px', textAlign: 'center', color: 'var(--text-muted)' }}>
+          {gmCoachLoading ? (
+            <>
+              <div style={{ fontSize: '36px', marginBottom: '12px' }}>⏳</div>
+              <p className="text-mono text-sm">{gmCoachStatus || 'Loading live GM analytics from Codeforces...'}</p>
+            </>
+          ) : (
+            <>
+              <p className="text-mono text-sm" style={{ marginBottom: 12 }}>
+                {failed ? gmCoachStatus : 'GM analytics have not been loaded yet.'}
+              </p>
+              <button onClick={handleLoadDynamicCoach} className="btn btn-primary btn-sm">
+                Load GM Analytics
+              </button>
+            </>
+          )}
         </div>
       );
     }
     const stats = gmCoachData.gmStats;
+    const gmDifficulty = stats.avgDifficulty ?? 2400;
     const handleSearch = async () => {
       setIsSearching(true);
       setSolutions([]); // clear current
@@ -1361,7 +1411,7 @@ function App() {
                  url: targetUrl 
              });
          }
-      } catch(e) {
+      } catch {
          setCodeModal({ 
              isOpen: true, 
              handle, 
@@ -1411,7 +1461,7 @@ function App() {
           
           {/* Global GM Averages */}
           <div className="cf-card" style={{ padding: '20px' }}>
-            <h3 className="text-micro text-muted" style={{ marginBottom: '16px' }}>DYNAMIC GM AGGREGATES ({stats.analyzedGms?.length || 5} ELITES)</h3>
+            <h3 className="text-micro text-muted" style={{ marginBottom: '16px' }}>DYNAMIC GM AGGREGATES ({stats.analyzedGms?.length || 0} ELITES)</h3>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', borderBottom: '1px solid var(--bg-page)', paddingBottom: '8px' }}>
                 <span className="text-micro text-secondary">AVERAGE SOLVED</span>
@@ -1423,11 +1473,11 @@ function App() {
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', borderBottom: '1px solid var(--bg-page)', paddingBottom: '8px' }}>
                 <span className="text-micro text-secondary">AVG DIFFICULTY</span>
-                <span className="text-mono text-lg verdict-wa-muted">{stats.avgDifficulty}</span>
+                <span className="text-mono text-lg verdict-wa-muted">{stats.avgDifficulty ?? 'N/A'}</span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end' }}>
                 <span className="text-micro text-secondary">WA/AC RATIO</span>
-                <span className="text-mono text-lg verdict-tle-muted">{stats.avgAttempts}</span>
+                <span className="text-mono text-lg verdict-tle-muted">{stats.avgAttempts ?? 'N/A'}</span>
               </div>
             </div>
             {gmCoachData && (
@@ -1442,13 +1492,13 @@ function App() {
             <h3 className="text-micro text-muted" style={{ marginBottom: '16px' }}>COACH'S TACTICAL INSIGHTS</h3>
             <div style={{ flexGrow: 1, display: 'flex', flexDirection: 'column', gap: '14px', justifyContent: 'center' }}>
               <p className="text-mono text-sm" style={{ color: 'var(--text-dark)', lineHeight: '1.5' }}>
-                "To reach Grandmaster, volume alone is insufficient. Elite GMs currently average <span className="text-primary">{stats.cadence}</span>, but their average problem difficulty is <span style={{ color: 'var(--accent-red-muted)' }}>{stats.avgDifficulty}</span>."
+                "To reach Grandmaster, volume alone is insufficient. Elite GMs currently average <span className="text-primary">{stats.cadence || 'N/A'}</span>, but their average problem difficulty is <span style={{ color: 'var(--accent-red-muted)' }}>{stats.avgDifficulty ?? 'N/A'}</span>."
               </p>
               <div style={{ background: 'rgba(255,69,58,0.05)', borderLeft: '2px solid var(--accent-red-muted)', padding: '10px 14px' }}>
                 <p className="text-mono text-micro text-secondary">
                   <strong>CRITICAL GAP:</strong> {gmCoachData?.userProfile 
-                    ? `Your current rating is ${gmCoachData.userProfile.rating}. You are targeting ${rankMeta.targetRating || 1900}, but you must condition yourself to solve ${stats.avgDifficulty}s to reach GM.` 
-                    : `You are currently solving problems ~${Math.max(0, stats.avgDifficulty - (rankMeta.targetRating || 1900))} points below the dynamic GM training threshold.`}
+                    ? `Your current rating is ${gmCoachData.userProfile.rating}. You are targeting ${rankMeta.targetRating || 1900}, but you must condition yourself to solve ${gmDifficulty}-rated problems to reach GM.`
+                    : `Your current training is ~${Math.max(0, gmDifficulty - (rankMeta.targetRating || 1900))} points below the dynamic GM training threshold.`}
                 </p>
               </div>
               <p className="text-mono text-micro text-muted">
@@ -1535,7 +1585,7 @@ function App() {
                <div className="text-mono text-sm text-muted text-center" style={{ padding: '40px' }}>Querying Codeforces API live...</div>
             ) : displayedSolutions.map((sol, idx) => (
               <div key={idx} onClick={() => openCode(sol.handle, sol.contestId, sol.subId)} style={{ 
-                display: 'grid', gridTemplateColumns: '150px 200px 1fr 100px 100px', padding: '12px 16px', borderBottom: '1px solid rgba(255,255,255,0.02)', cursor: 'pointer'
+                display: 'grid', gridTemplateColumns: '150px 200px 1fr 100px 100px', padding: '12px 16px', borderBottom: '1px solid var(--border)', cursor: 'pointer'
               }} className="text-mono text-sm hover-bg">
                 <span className="text-primary">{sol.handle}</span>
                 <span style={{ 
@@ -1563,38 +1613,7 @@ function App() {
 
 
 
-  const exportTearSheet = () => {
-    const tearSheet = `<!DOCTYPE html><html><head><title>CP Performance Tear Sheet</title>
-<style>body{font-family:'SF Mono',monospace;background:#0a0a0c;color:#e0e0e0;padding:40px;max-width:800px;margin:0 auto}
-h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;font-size:14px;margin-top:32px}
-.metric{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1a1a1a}
-.val{color:#00d4aa;font-weight:bold}.warn{color:#ff6b6b}</style></head><body>
-<h1>◆ Competitive Programming Performance Tear Sheet</h1>
-<p style="color:#666">Generated ${new Date().toISOString().split('T')[0]} | Handle: ${cfHandle}</p>
-<h2>EXECUTION METRICS</h2>
-<div class="metric"><span>Inter-Submission Cadence</span><span class="val">14.2 min avg</span></div>
-<div class="metric"><span>GM Baseline Cadence</span><span class="val">22.8 min avg</span></div>
-<div class="metric"><span>Session Depth Score</span><span class="warn">Volume-Priority (Below GM Baseline)</span></div>
-<h2>STRUCTURAL COMPLEXITY</h2>
-<div class="metric"><span>Template Maturity Index</span><span class="val">Level 3 / 5</span></div>
-<div class="metric"><span>Custom Structures Deployed</span><span class="val">ModularInt, DSU, SegTree</span></div>
-<div class="metric"><span>Missing GM Tooling</span><span class="warn">LazySegTree, LiChaoTree, CentroidDecomp</span></div>
-<h2>ENDURANCE PROFILE</h2>
-<div class="metric"><span>Avg Time-to-Solve (1900+)</span><span class="val">28 min</span></div>
-<div class="metric"><span>GM Baseline (1900+)</span><span class="val">45 min</span></div>
-<div class="metric"><span>Editorial Dependency Rate</span><span class="warn">62% (GM Baseline: 15%)</span></div>
-<h2>COMPILE LATENCY</h2>
-<div class="metric"><span>Avg Local Compile</span><span class="val">1.2s</span></div>
-<div class="metric"><span>P99 Compile</span><span class="val">3.8s</span></div>
-</body></html>`;
-    const blob = new Blob([tearSheet], { type: 'text/html' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `cp_tearsheet_${cfHandle}_${Date.now()}.html`;
-    a.click();
-  };
-
-  // ── Foundry Intelligence State ──
+  // Foundry Intelligence State
   const [foundryTarget, setFoundryTarget] = useState('grandmaster');
   const [foundryData, setFoundryData] = useState(null);
   const [foundryStatus, setFoundryStatus] = useState('');
@@ -1663,8 +1682,8 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
             </button>
             <button onClick={() => setGoalEditing(!goalEditing)} style={{ background: 'none', border: `1px solid ${rankMeta.color}`, color: rankMeta.color, borderRadius: '8px', padding: '8px 18px', cursor: 'pointer' }} className="text-mono text-sm">⚙ GOALS</button>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <div style={{ width: '7px', height: '7px', borderRadius: '50%', background: fd ? '#30d158' : '#ff6b6b', boxShadow: `0 0 8px ${fd ? '#30d158' : '#ff6b6b'}`, animation: 'pulse 2s infinite' }}></div>
-              <span className="text-micro text-secondary">{fd ? 'LIVE' : 'OFFLINE'}</span>
+              <div style={{ width: '7px', height: '7px', borderRadius: '50%', background: fd ? '#30d158' : foundryLoading ? 'var(--icpc-gold)' : 'var(--text-muted)', boxShadow: fd ? '0 0 8px #30d158' : 'none', animation: foundryLoading ? 'pulse 2s infinite' : 'none' }}></div>
+              <span className="text-micro text-secondary">{fd ? 'LIVE' : foundryLoading ? 'SYNCING' : 'NOT SYNCED'}</span>
             </div>
           </div>
         </div>
@@ -1761,7 +1780,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
               </div>
               <div style={{ overflowY: 'auto', maxHeight: '240px' }}>
                 {rising.map((r, i) => (
-                  <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid rgba(255,255,255,0.02)', alignItems: 'center' }} className="text-mono text-sm">
+                  <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid var(--border)', alignItems: 'center' }} className="text-mono text-sm">
                     <span style={{ color: rankMeta.color, fontWeight: 600 }}>{r.handle}</span>
                     <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
                       <span className="text-secondary">{r.oldRating}→</span>
@@ -1778,7 +1797,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
             <div className="cf-card" style={{ padding: '16px' }}>
               <h3 className="text-micro text-muted" style={{ marginBottom: '10px' }}>DIFFICULTY DNA — VOLUME QUOTA</h3>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
-                {(gaps?.bucketGaps || []).map((g, i) => (
+                {(gaps?.bucketGaps || []).map((g) => (
                   <div key={g.bucket}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '2px' }} className="text-mono text-sm">
                       <span className="text-secondary">{g.bucket}</span>
@@ -1800,7 +1819,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
             <div className="cf-card" style={{ padding: '16px' }}>
               <h3 className="text-micro text-muted" style={{ marginBottom: '10px' }}>TAG GAP — STRENGTHS & WEAKNESSES</h3>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', overflowY: 'auto', maxHeight: '280px' }}>
-                {(gaps?.tagGaps || []).slice(0, 12).map((g, i) => {
+                {(gaps?.tagGaps || []).slice(0, 12).map((g) => {
                   const isWeak = g.pct < 60;
                   const isStrong = g.pct >= 100;
                   return (
@@ -1852,7 +1871,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
               </div>
               <div style={{ overflowY: 'auto', maxHeight: '280px' }}>
                 {recs.slice(0, 15).map((p, i) => (
-                  <a key={i} href={`https://codeforces.com/problemset/problem/${p.contestId}/${p.index}`} target="_blank" rel="noreferrer" style={{ textDecoration: 'none', display: 'grid', gridTemplateColumns: '70px 1fr 60px', padding: '6px 4px', borderBottom: '1px solid rgba(255,255,255,0.02)', alignItems: 'center' }} className="text-mono text-sm">
+                  <a key={i} href={`https://codeforces.com/problemset/problem/${p.contestId}/${p.index}`} target="_blank" rel="noreferrer" style={{ textDecoration: 'none', display: 'grid', gridTemplateColumns: '70px 1fr 60px', padding: '6px 4px', borderBottom: '1px solid var(--border)', alignItems: 'center' }} className="text-mono text-sm">
                     <span style={{ color: getCfColor(p.rating) }}>{p.rating}</span>
                     <span className="text-primary" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.contestId}{p.index} {p.name}</span>
                     <span className="text-micro text-secondary" style={{ textAlign: 'right' }}>{p.count}/{co?.size}</span>
@@ -2035,7 +2054,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
         {teProblems.length > 0 && (
           <div className="cf-card" style={{ flexGrow: 1, display: 'flex', flexDirection: 'column', padding: '0', overflow: 'hidden' }}>
             {/* Summary Stats Bar */}
-            <div style={{ padding: '12px 20px', display: 'flex', gap: '24px', background: 'var(--bg-page)', borderBottom: '1px solid rgba(255,255,255,0.06)', flexShrink: 0 }}>
+            <div style={{ padding: '12px 20px', display: 'flex', gap: '24px', background: 'var(--bg-page)', borderBottom: '1px solid var(--border)', flexShrink: 0 }}>
               <div className="text-mono text-sm">
                 <span className="text-muted">PROBLEMS:</span> <span className="text-primary">{sorted.length}</span>
               </div>
@@ -2099,7 +2118,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
 
             {/* Pagination */}
             {totalPages > 1 && (
-              <div style={{ padding: '10px 16px', display: 'flex', gap: '8px', justifyContent: 'center', borderTop: '1px solid rgba(255,255,255,0.06)', flexShrink: 0 }}>
+              <div style={{ padding: '10px 16px', display: 'flex', gap: '8px', justifyContent: 'center', borderTop: '1px solid var(--border)', flexShrink: 0 }}>
                 <button onClick={() => setTePage(Math.max(0, tePage - 1))} disabled={tePage === 0} style={{ background: 'var(--bg-code)', border: '1px solid var(--border)', borderRadius: '6px', padding: '6px 14px', color: tePage === 0 ? 'var(--text-tertiary)' : 'var(--text-dark)', cursor: tePage === 0 ? 'default' : 'pointer' }} className="text-mono text-sm">← PREV</button>
                 <span className="text-mono text-sm text-secondary" style={{ alignSelf: 'center' }}>{tePage + 1} / {totalPages}</span>
                 <button onClick={() => setTePage(Math.min(totalPages - 1, tePage + 1))} disabled={tePage >= totalPages - 1} style={{ background: 'var(--bg-code)', border: '1px solid var(--border)', borderRadius: '6px', padding: '6px 14px', color: tePage >= totalPages - 1 ? 'var(--text-tertiary)' : 'var(--text-dark)', cursor: tePage >= totalPages - 1 ? 'default' : 'pointer' }} className="text-mono text-sm">NEXT →</button>
@@ -2132,7 +2151,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
     setThLoading(true);
     setThStatus('Verifying handle...');
     try {
-      const res = await fetch(`https://codeforces.com/api/user.info?handles=${thSetupHandle}`);
+      const res = await fetch(`https://codeforces.com/api/user.info?handles=${encodeURIComponent(thSetupHandle.trim())}`);
       const json = await res.json();
       if (json.status !== 'OK') throw new Error('Handle not found');
       const user = json.result[0];
@@ -2149,6 +2168,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
         createdAt: Date.now(),
       };
       saveUserProfile(profile);
+      saveGoals({ targetRank: thSetupGoalRank, days: thSetupDays, dailyQuota: thSetupDailyQ, sprintStart: Math.floor(Date.now() / 1000) });
       setThProfile(profile);
       setThSetupMode(false);
       setThStatus('Profile saved!');
@@ -2295,7 +2315,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
             {/* Rating bands */}
             {[1200,1400,1600,1900,2100,2400,2600,2800,3000].filter(r => r >= rMin && r <= rMax).map(r => (
               <g key={r}>
-                <line x1={paddingX} y1={toY(r)} x2={gW - rightPadding} y2={toY(r)} stroke="rgba(255,255,255,0.06)" />
+                <line x1={paddingX} y1={toY(r)} x2={gW - rightPadding} y2={toY(r)} stroke="var(--border)" />
                 <text x="4" y={toY(r) + 3} fill="var(--text-muted)" fontSize="10" fontFamily="monospace">{r}</text>
               </g>
             ))}
@@ -2365,7 +2385,14 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
           </div>
           <div style={{ display: 'flex', gap: '8px' }}>
             <button onClick={thSyncProgress} disabled={thLoading} className="text-mono text-micro" style={{ background: 'var(--bg-code)', border: '1px solid var(--icpc-blue)', borderRadius: '6px', padding: '8px 16px', color: 'var(--icpc-blue)', cursor: 'pointer' }}>⟳ SYNC</button>
-            <button onClick={() => setThSetupMode(true)} className="text-mono text-micro" style={{ background: 'var(--bg-code)', border: '1px solid var(--border)', borderRadius: '6px', padding: '8px 16px', color: 'var(--text-muted)', cursor: 'pointer' }}>⚙ EDIT</button>
+            <button onClick={() => {
+              const savedGoals = loadGoals();
+              setThSetupHandle(thProfile?.handle || cfHandle);
+              setThSetupGoalRank(savedGoals.targetRank || thProfile?.goalRank || 'candidate master');
+              setThSetupDays(Number(savedGoals.days) || thProfile?.goalDays || 50);
+              setThSetupDailyQ(Number(savedGoals.dailyQuota) || thProfile?.dailyQuota || 3);
+              setThSetupMode(true);
+            }} className="text-mono text-micro" style={{ background: 'var(--bg-code)', border: '1px solid var(--border)', borderRadius: '6px', padding: '8px 16px', color: 'var(--text-muted)', cursor: 'pointer' }}>⚙ EDIT</button>
           </div>
         </div>
 
@@ -2465,7 +2492,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
 
           {thRivals && thRivals.rivals.length > 0 && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginBottom: '12px' }}>
-              {thRivals.rivals.map((r, i) => (
+              {thRivals.rivals.map((r) => (
                 <div key={r.handle} className="cf-card" style={{ padding: '10px 12px', textAlign: 'center' }}>
                   <a href={`https://codeforces.com/profile/${r.handle}`} target="_blank" rel="noreferrer" className="text-mono text-sm" style={{ color: getCfColor(r.rating), textDecoration: 'none', fontWeight: 'bold' }}>{r.handle}</a>
                   <div className="text-mono text-micro" style={{ color: getCfColor(r.rating), marginTop: '2px' }}>{r.rating}</div>
@@ -2488,7 +2515,10 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
   };
 
   const applyUserData = (u) => {
-    if (u.cf_handle) setCfHandle(u.cf_handle);
+    if (u.cf_handle) {
+      setCfHandle(u.cf_handle);
+      setThSetupHandle(u.cf_handle);
+    }
     if (u.lc_handle) setLcHandle(u.lc_handle);
     if (u.nvidia_key) { setCoachNvidiaKey(u.nvidia_key); localStorage.setItem('ag_nvidia_key', u.nvidia_key); }
     if (u.goal_rank) setThSetupGoalRank(u.goal_rank);
@@ -2508,9 +2538,9 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       if (data.user) {
         applyUserData(data.user);
         // Auto-sync CF profile after login
-        if (data.user.cf_handle) setTimeout(fetchUserProfile, 400);
+        if (data.user.cf_handle) fetchUserProfile(data.user.cf_handle);
       }
-    } catch(e) { alert("Backend error — is the server running?"); }
+    } catch { alert("Backend error — is the server running?"); }
   };
 
   const googleLogin = useGoogleLogin({
@@ -2554,7 +2584,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
           const u = data.user;
           setUser({ ...u, avatar: u.avatar || userInfo.picture, displayName: userInfo.name });
           applyUserData(u);
-          if (u.cf_handle) setTimeout(fetchUserProfile, 400);
+          if (u.cf_handle) fetchUserProfile(u.cf_handle);
         } catch (backendErr) {
           alert(
             '⚠️ Google account verified, but our backend is unreachable.\n\n' +
@@ -2576,6 +2606,12 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       );
     },
   });
+
+  const enterDemoMode = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set('demo', 'true');
+    window.location.href = url.toString();
+  };
 
   const renderAuth = () => (
     <div className="auth-screen">
@@ -2622,6 +2658,14 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       {/* Right panel */}
       <div className="auth-right-panel">
         <div className="auth-form-box">
+          {backendOffline && (
+            <div className="auth-offline-banner">
+              <div>
+                <strong>Backend unreachable.</strong> Start the local backend on {BACKEND.replace(/^https?:\/\//, '')}, or explore the clearly badged sample tour.
+              </div>
+              <button type="button" className="btn btn-outline btn-sm" onClick={enterDemoMode}>Try Live Demo</button>
+            </div>
+          )}
           <h1 style={{ fontSize: '22px', fontWeight: 800, color: 'var(--text-dark)', marginBottom: '4px' }}>
             {isLoginMode ? 'Sign In' : 'Create Account'}
           </h1>
@@ -2641,15 +2685,19 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
               {isLoginMode ? 'Sign In →' : 'Create Account →'}
             </button>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', margin: '20px 0' }}>
-            <div style={{ flex: 1, height: '1px', background: 'var(--border)' }}></div>
-            <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>or</span>
-            <div style={{ flex: 1, height: '1px', background: 'var(--border)' }}></div>
-          </div>
-          <button className="btn btn-ghost" style={{ width: '100%', justifyContent: 'center', gap: '10px' }} onClick={() => googleLogin()}>
-            <svg viewBox="0 0 24 24" width="16" height="16"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/></svg>
-            Continue with Google
-          </button>
+          {GOOGLE_CLIENT_ID && (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', margin: '20px 0' }}>
+                <div style={{ flex: 1, height: '1px', background: 'var(--border)' }}></div>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>or</span>
+                <div style={{ flex: 1, height: '1px', background: 'var(--border)' }}></div>
+              </div>
+              <button className="btn btn-ghost" style={{ width: '100%', justifyContent: 'center', gap: '10px' }} onClick={() => googleLogin()}>
+                <svg viewBox="0 0 24 24" width="16" height="16"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/></svg>
+                Continue with Google
+              </button>
+            </>
+          )}
           <p style={{ textAlign: 'center', marginTop: '24px', fontSize: '13px', color: 'var(--text-muted)' }}>
             <a onClick={() => setIsLoginMode(!isLoginMode)} style={{ cursor: 'pointer', color: 'var(--icpc-blue)' }}>
               {isLoginMode ? "Don't have an account? Sign up" : "Already have an account? Sign in"}
@@ -2745,24 +2793,25 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       if (/lower_bound|upper_bound|binary_search|bisect/.test(t)) hasBinarySearch = true;
       if (/log2?\s*\(|__lg\s*\(/.test(t)) hasLog = true;
     }
-    let complexity = '', ops = 0, verdict = 'SAFE';
+    let complexity;
+    let ops;
     const N = 200000; // typical constraint
     if (maxDepth <= 1 && (hasSort || hasBinarySearch)) {
       complexity = 'O(N log N)'; ops = N * Math.log2(N);
     } else if (maxDepth <= 1) {
       complexity = 'O(N)'; ops = N;
     } else if (maxDepth === 2 && hasLog) {
-      complexity = 'O(N² log N)'; ops = N * N * Math.log2(N); verdict = 'CRITICAL';
+      complexity = 'O(N * log N)'; ops = N * Math.log2(N);
     } else if (maxDepth === 2) {
-      complexity = 'O(N²)'; ops = N * N; verdict = ops > 1e8 ? 'DANGER' : 'BORDERLINE';
+      complexity = 'O(N^2)'; ops = N * N;
     } else if (maxDepth === 3) {
-      complexity = 'O(N³)'; ops = N * N * N; verdict = 'CRITICAL';
+      complexity = 'O(N^3)'; ops = N * N * N;
     } else {
-      complexity = `O(N^${maxDepth})`; ops = Math.pow(N, maxDepth); verdict = 'CRITICAL';
+      complexity = `O(N^${maxDepth})`; ops = Math.pow(N, maxDepth);
     }
+    let verdict = 'CRITICAL';
     if (ops <= 1e8) verdict = 'SAFE';
     else if (ops <= 5e8) verdict = 'DANGER';
-    else verdict = 'CRITICAL';
     setDaceResult({ complexity, ops, verdict, maxDepth, hasSort, hasBinarySearch, N,
       detail: `Detected ${maxDepth} nested loop(s)${hasSort ? ' + sort()' : ''}${hasBinarySearch ? ' + binary search' : ''}. At N=${fmt(N)}: ~${ops.toExponential(1)} operations.`
     });
@@ -3202,9 +3251,11 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
         <p className="text-base text-muted">A dynamic 3D mapping of your competitive programming topic proficiency. Hover for insights, click to queue drills.</p>
       </div>
       <div style={{ flexGrow: 1, minHeight: 0 }}>
-        <SkillTree3D userHandle={cfHandle} onNodeClick={(node) => {
-          alert(`Queuing 3 targeted problems for ${node.name} (Elo: ${node.elo}). Check your Training Hub!`);
-        }} />
+        <Suspense fallback={<div className="text-mono text-sm text-muted" style={{ padding: 28, textAlign: 'center' }}>Loading 3D skill tree...</div>}>
+          <SkillTree3D userHandle={cfHandle} onNodeClick={(node) => {
+            alert(`Queuing 3 targeted problems for ${node.name} (Elo: ${node.elo}). Check your Training Hub!`);
+          }} />
+        </Suspense>
       </div>
     </div>
   );
@@ -3228,7 +3279,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
             <input value={lcHandle} onChange={e => setLcHandle(e.target.value)} className="text-mono text-base" style={{ background: 'var(--bg-code)', border: '1px solid var(--border)', borderRadius: '8px', padding: '12px', color: 'var(--text-dark)', width: '100%', boxSizing: 'border-box', outline: 'none' }} />
           </div>
         </div>
-        <button onClick={fetchUserProfile} style={{ background: 'var(--icpc-blue)', color: '#000', border: 'none', borderRadius: '8px', padding: '12px', cursor: 'pointer', fontWeight: 'bold', width: '100%', transition: 'opacity 0.2s', marginTop: '8px' }}>
+        <button onClick={() => fetchUserProfile(cfHandle)} style={{ background: 'var(--icpc-blue)', color: '#000', border: 'none', borderRadius: '8px', padding: '12px', cursor: 'pointer', fontWeight: 'bold', width: '100%', transition: 'opacity 0.2s', marginTop: '8px' }}>
           {profile.loading ? 'SYNCING FROM CODEFORCES...' : 'TEST CODEFORCES SYNC'}
         </button>
       </div>
@@ -3274,10 +3325,11 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
             });
           }
           saveGoals({ targetRank: thSetupGoalRank, days: thSetupDays, dailyQuota: thSetupDailyQ, sprintStart: Math.floor(Date.now() / 1000) });
+          setUser(prev => (prev ? { ...prev, cf_handle: cfHandle, lc_handle: lcHandle, goal_rank: thSetupGoalRank } : prev));
           setThSetupMode(false);
-          await fetchUserProfile();
+          await fetchUserProfile(cfHandle);
           alert('Profile synced successfully.');
-        } catch(e) { alert('Failed to sync — check backend connection.'); }
+        } catch { alert('Failed to sync — check backend connection.'); }
       }} className="btn btn-primary btn-lg" style={{ width: '100%', marginTop: '8px' }}>
         Save & Sync Profile
       </button>
@@ -3296,10 +3348,13 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
   );
 
   if (!user) return renderAuth();
-  if (isSpatialHome) return renderSpatialHome();
 
   const viewNames = {
     command_center: 'Command Center',
+    community: 'Global Leaderboard',
+    coach_portal: 'Coach Portal',
+    upsolve_queue: 'Upsolve Queue',
+    dna_dashboard: 'Coder DNA',
     crucible: 'Socratic Coach',
     golden_path: 'Golden Path',
     graveyard: 'Spaced Repetition',
@@ -3330,7 +3385,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       const r = await fetch(`${BACKEND}/api/dna/performance-arc/${cfHandle}`);
       const d = await r.json();
       if (d.success) setArcData(d.arc);
-    } catch { }
+    } catch { void 0; }
     setArcLoading(false);
   };
 
@@ -3342,7 +3397,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       const r = await fetch(`${BACKEND}/api/achievements/${cfHandle}`);
       const d = await r.json();
       if (d.success) setAchievements(d);
-    } catch { }
+    } catch { void 0; }
     setAchievementsLoading(false);
   };
 
@@ -3352,7 +3407,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       const r = await fetch(`${BACKEND}/api/mentor/students/${cfHandle}`);
       const d = await r.json();
       if (d.success) setMentorStudents(d.students);
-    } catch { }
+    } catch { void 0; }
   };
 
   const sendChat = async () => {
@@ -3382,7 +3437,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       const r = await fetch(`${BACKEND}/api/dna/compare/${cfHandle}/${peerHandle}`);
       const d = await r.json();
       if (d.success) setPeerData(d);
-    } catch { }
+    } catch { void 0; }
     setPeerLoading(false);
   };
 
@@ -3393,7 +3448,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       const r = await fetch(`${BACKEND}/api/contest/postmortem/${cfHandle}/${pmContestId}`);
       const d = await r.json();
       if (d.success) setPmData(d);
-    } catch { }
+    } catch { void 0; }
     setPmLoading(false);
   };
 
@@ -3415,7 +3470,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
       const r = await fetch(`${BACKEND}/api/mentor/annotations/${mentorSelectedSession}`);
       const d = await r.json();
       if (d.success) setMentorAnnotations(d.annotations);
-    } catch { }
+    } catch { void 0; }
   };
 
   // ── New View Render Functions ─────────────────────────────────────────────
@@ -3498,13 +3553,13 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
                 <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--icpc-blue)', marginBottom: 8 }}>You: {cfHandle}</div>
                 <svg width={radarSize} height={radarSize} style={{ overflow: 'visible' }}>
                   {[0.25, 0.5, 0.75, 1].map(r => (
-                    <polygon key={r} points={angles.map(a => `${radarCenter + radarR * r * Math.cos(a)},${radarCenter + radarR * r * Math.sin(a)}`).join(' ')} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="1" />
+                    <polygon key={r} points={angles.map(a => `${radarCenter + radarR * r * Math.cos(a)},${radarCenter + radarR * r * Math.sin(a)}`).join(' ')} fill="none" stroke="var(--border)" strokeWidth="1" />
                   ))}
                   {axes.map((label, i) => {
                     const angle = angles[i];
                     return <g key={i}>
-                      <line x1={radarCenter} y1={radarCenter} x2={radarCenter + radarR * Math.cos(angle)} y2={radarCenter + radarR * Math.sin(angle)} stroke="rgba(255,255,255,0.1)" strokeWidth="1" />
-                      <text x={radarCenter + (radarR + 15) * Math.cos(angle)} y={radarCenter + (radarR + 15) * Math.sin(angle)} textAnchor="middle" fill="rgba(255,255,255,0.5)" fontSize="10">{label}</text>
+                      <line x1={radarCenter} y1={radarCenter} x2={radarCenter + radarR * Math.cos(angle)} y2={radarCenter + radarR * Math.sin(angle)} stroke="var(--border)" strokeWidth="1" />
+                      <text x={radarCenter + (radarR + 15) * Math.cos(angle)} y={radarCenter + (radarR + 15) * Math.sin(angle)} textAnchor="middle" fill="var(--text-muted)" fontSize="10">{label}</text>
                     </g>;
                   })}
                   <polygon points={makePoints(peerData.profile1)} fill="rgba(94,207,255,0.15)" stroke="#5ecfff" strokeWidth="2" />
@@ -3514,13 +3569,13 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
                 <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--icpc-gold)', marginBottom: 8 }}>{peerData.handle2} {peerData.cf2Rank ? `(${peerData.cf2Rank})` : ''}</div>
                 <svg width={radarSize} height={radarSize} style={{ overflow: 'visible' }}>
                   {[0.25, 0.5, 0.75, 1].map(r => (
-                    <polygon key={r} points={angles.map(a => `${radarCenter + radarR * r * Math.cos(a)},${radarCenter + radarR * r * Math.sin(a)}`).join(' ')} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="1" />
+                    <polygon key={r} points={angles.map(a => `${radarCenter + radarR * r * Math.cos(a)},${radarCenter + radarR * r * Math.sin(a)}`).join(' ')} fill="none" stroke="var(--border)" strokeWidth="1" />
                   ))}
                   {axes.map((label, i) => {
                     const angle = angles[i];
                     return <g key={i}>
-                      <line x1={radarCenter} y1={radarCenter} x2={radarCenter + radarR * Math.cos(angle)} y2={radarCenter + radarR * Math.sin(angle)} stroke="rgba(255,255,255,0.1)" strokeWidth="1" />
-                      <text x={radarCenter + (radarR + 15) * Math.cos(angle)} y={radarCenter + (radarR + 15) * Math.sin(angle)} textAnchor="middle" fill="rgba(255,255,255,0.5)" fontSize="10">{label}</text>
+                      <line x1={radarCenter} y1={radarCenter} x2={radarCenter + radarR * Math.cos(angle)} y2={radarCenter + radarR * Math.sin(angle)} stroke="var(--border)" strokeWidth="1" />
+                      <text x={radarCenter + (radarR + 15) * Math.cos(angle)} y={radarCenter + (radarR + 15) * Math.sin(angle)} textAnchor="middle" fill="var(--text-muted)" fontSize="10">{label}</text>
                     </g>;
                   })}
                   <polygon points={makePoints(peerData.profile2)} fill="rgba(251,191,36,0.15)" stroke="#fbbf24" strokeWidth="2" />
@@ -3531,7 +3586,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
               <div style={{ marginTop: 20, borderTop: '1px solid var(--border)', paddingTop: 16 }}>
                 <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Closing The Gap</div>
                 {peerData.gaps.map((g, i) => (
-                  <div key={i} style={{ display: 'flex', gap: 10, padding: '8px 0', borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
+                  <div key={i} style={{ display: 'flex', gap: 10, padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
                     <div style={{ color: '#f87171', fontWeight: 700, fontSize: 11, width: 80 }}>{g.area} -{g.gap}pts</div>
                     <div style={{ fontSize: 11, color: 'var(--text-body)' }}>{g.advice}</div>
                   </div>
@@ -3574,7 +3629,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
           <div className="cf-card" style={{ padding: 20 }}>
             <div className="text-micro text-muted" style={{ marginBottom: 12 }}>PROBLEM TIMELINE</div>
             {pmData.timeline?.map((p, i) => (
-              <div key={i} style={{ display: 'flex', gap: 12, padding: '8px 0', borderBottom: '1px solid rgba(255,255,255,0.04)', alignItems: 'center' }}>
+              <div key={i} style={{ display: 'flex', gap: 12, padding: '8px 0', borderBottom: '1px solid var(--border)', alignItems: 'center' }}>
                 <div style={{ width: 32, height: 32, borderRadius: '50%', background: p.firstAC ? 'rgba(74,222,128,0.15)' : 'rgba(248,113,113,0.15)', border: `1px solid ${p.firstAC ? '#4ade80' : '#f87171'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: 12, color: p.firstAC ? '#4ade80' : '#f87171', flexShrink: 0 }}>{p.index}</div>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 12, fontWeight: 600 }}>{p.name} {p.rating ? <span style={{ fontSize: 10, color: '#fbbf24' }}>({p.rating})</span> : ''}</div>
@@ -3684,7 +3739,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
               <div className="text-micro text-muted" style={{ marginBottom: 10 }}>SESSION BREAKDOWN</div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 200, overflowY: 'auto' }}>
                 {arcData.slice().reverse().slice(0, 10).map((d, i) => (
-                  <div key={i} style={{ display: 'flex', gap: 12, padding: '4px 0', borderBottom: '1px solid rgba(255,255,255,0.04)', fontSize: 11 }}>
+                  <div key={i} style={{ display: 'flex', gap: 12, padding: '4px 0', borderBottom: '1px solid var(--border)', fontSize: 11 }}>
                     <span style={{ color: 'var(--text-muted)', width: 80, flexShrink: 0 }}>{new Date(d.date).toLocaleDateString()}</span>
                     <span style={{ color: 'var(--icpc-blue)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.problemName}</span>
                     <span style={{ color: '#5ecfff', fontFamily: 'var(--font-mono)', width: 32 }}>{d.speed?.toFixed(0)}</span>
@@ -3721,7 +3776,7 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
           <div className="cf-card" style={{ padding: 16 }}>
             <div className="text-micro text-muted" style={{ marginBottom: 8 }}>STUDENTS</div>
             {mentorStudents.map(s => (
-              <div key={s.handle} onClick={() => setMentorStudentHandle(s.handle)} style={{ padding: '8px 0', borderBottom: '1px solid rgba(255,255,255,0.04)', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div key={s.handle} onClick={() => setMentorStudentHandle(s.handle)} style={{ padding: '8px 0', borderBottom: '1px solid var(--border)', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ fontSize: 12, color: 'var(--icpc-blue)' }}>{s.handle}</span>
                 <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{s.sessionsAnnotated} sessions</span>
               </div>
@@ -3839,31 +3894,35 @@ h1{color:#00d4aa;border-bottom:1px solid #333;padding-bottom:16px}h2{color:#888;
         {renderSidebar()}
         <main className="main-content">
           <div className="view-area">
-            {activeView === 'command_center' && renderCommandCenter()}
-            {activeView === 'community' && <CommunityLeaderboard />}
-            {activeView === 'coach_portal' && <CoachPortal />}
-            {activeView === 'upsolve_queue' && <UpsolveQueue cfHandle={cfHandle} />}
-            {activeView === 'crucible' && renderCrucible()}
-            {activeView === 'golden_path' && renderGoldenPath()}
-            {activeView === 'graveyard' && renderGraveyard()}
-            {activeView === 'code_explorer' && renderCodeExplorer()}
-            {activeView === 'palantir_hub' && renderPalantirHub()}
-            {activeView === 'topic_explorer' && renderTopicExplorer()}
-            {activeView === 'training_hub' && renderTrainingHub()}
-            {activeView === 'complexity_analyzer' && renderComplexityAnalyzer()}
-            {activeView === 'memory_profiler' && renderMemoryProfiler()}
-            {activeView === 'contest_simulator' && renderContestSimulator()}
-            {activeView === 'telemetry' && renderTelemetry()}
-            {activeView === 'drawdown' && renderDrawdown()}
-            {activeView === 'skill_tree' && renderSkillTree()}
-            {activeView === 'settings' && renderSettings()}
-            {activeView === 'dna_dashboard' && <DNADashboard cfHandle={cfHandle} />}
-            {activeView === 'ai_coach_chat' && renderAICoachChat()}
-            {activeView === 'peer_compare' && renderPeerCompare()}
-            {activeView === 'contest_postmortem' && renderContestPostmortem()}
-            {activeView === 'achievements' && renderAchievements()}
-            {activeView === 'performance_arc' && renderPerformanceArc()}
-            {activeView === 'mentor_view' && renderMentorView()}
+            {isSpatialHome ? renderSpatialHome() : (
+              <>
+                {activeView === 'command_center' && renderCommandCenter()}
+                {activeView === 'community' && <CommunityLeaderboard />}
+                {activeView === 'coach_portal' && <CoachPortal />}
+                {activeView === 'upsolve_queue' && <UpsolveQueue cfHandle={cfHandle} />}
+                {activeView === 'crucible' && renderCrucible()}
+                {activeView === 'golden_path' && renderGoldenPath()}
+                {activeView === 'graveyard' && renderGraveyard()}
+                {activeView === 'code_explorer' && renderCodeExplorer()}
+                {activeView === 'palantir_hub' && renderPalantirHub()}
+                {activeView === 'topic_explorer' && renderTopicExplorer()}
+                {activeView === 'training_hub' && renderTrainingHub()}
+                {activeView === 'complexity_analyzer' && renderComplexityAnalyzer()}
+                {activeView === 'memory_profiler' && renderMemoryProfiler()}
+                {activeView === 'contest_simulator' && renderContestSimulator()}
+                {activeView === 'telemetry' && renderTelemetry()}
+                {activeView === 'drawdown' && renderDrawdown()}
+                {activeView === 'skill_tree' && renderSkillTree()}
+                {activeView === 'settings' && renderSettings()}
+                {activeView === 'dna_dashboard' && <DNADashboard cfHandle={cfHandle} />}
+                {activeView === 'ai_coach_chat' && renderAICoachChat()}
+                {activeView === 'peer_compare' && renderPeerCompare()}
+                {activeView === 'contest_postmortem' && renderContestPostmortem()}
+                {activeView === 'achievements' && renderAchievements()}
+                {activeView === 'performance_arc' && renderPerformanceArc()}
+                {activeView === 'mentor_view' && renderMentorView()}
+              </>
+            )}
           </div>
         </main>
       </div>

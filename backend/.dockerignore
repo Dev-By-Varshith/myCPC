@@ -7,3 +7,11 @@ antigravity.db-journal
 .gitignore
 .env
 .env.local
+cf_profile
+screenshot_login.png
+cf_test.html
+*.sqlite
+*.sqlite-journal
+*.db-shm
+*.db-wal
+.env.*

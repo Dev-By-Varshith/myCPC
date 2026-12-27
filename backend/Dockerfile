@@ -1,18 +1,13 @@
-FROM node:20
+FROM node:20-bookworm
 WORKDIR /app
 
-# Copy package configuration
 COPY package*.json ./
+RUN npm ci --omit=dev
 
-# Install dependencies (better-sqlite3 compiles automatically using pre-installed tools in full node:20 image)
-RUN npm install --omit=dev
-
-# Copy the rest of the application files
 COPY . .
 
-# Expose port and configure environment
-EXPOSE 3002
-ENV PORT=3002
 ENV NODE_ENV=production
+ENV PORT=3002
+EXPOSE 3002
 
 CMD ["npm", "start"]

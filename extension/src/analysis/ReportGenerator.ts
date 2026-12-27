@@ -1,3 +1,4 @@
+import * as vscode from 'vscode';
 import { getBackendUrl } from '../env';
 import * as https from 'https';
 import * as http from 'http';
@@ -74,6 +75,7 @@ export class ReportGenerator {
       problemConfig: summary.problemConfig,
       sessionEvents: summary.events,
       finalCode: summary.finalCode,
+      telemetry: (summary as any).telemetry,
       userGeminiKey: userGeminiKey || undefined
     });
 

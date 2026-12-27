@@ -139,12 +139,19 @@ async function getProblemIntelligence(payload) {
     const backend = stored.backendUrl || globalThis.APP_CONFIG.backendUrl;
     if (!handle) return null;
 
-    const res = await fetch(`${backend}/api/dna/problem-intel`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cfHandle: handle, ...payload })
+    const params = new URLSearchParams({
+      cfHandle: handle,
+      contestId: payload?.contestId ?? '',
+      problemIndex: payload?.problemIndex ?? '',
+      timeLimit: payload?.timeLimit ?? '',
+      judge: payload?.judge || 'Codeforces'
     });
-    return res.ok ? await res.json() : null;
+    const res = await fetch(`${backend}/api/dna/problem-intel?${params.toString()}`, {
+      signal: AbortSignal.timeout(6000)
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data && data.success !== false && !data.error ? data : null;
   } catch { return null; }
 }
 
