@@ -89,6 +89,17 @@ cp chrome-extension/config.example.js chrome-extension/config.js
 
 Edit `backendUrl` in `chrome-extension/config.js`, then open `chrome://extensions/`, enable Developer Mode, choose **Load unpacked**, and select `chrome-extension/`.
 
+#### Troubleshooting
+
+- **`listenerUrl` configuration:** `chrome-extension/config.js` (copied from `config.example.js`) defines both `backendUrl` (default `http://localhost:3002`) and `listenerUrl` (default `http://localhost:10043`). Unlike `backendUrl` (which can be overridden from the extension popup), `listenerUrl` has **no popup UI setting, no `chrome.storage` override, and no fallback value** if omitted. It is read by:
+  - `chrome-extension/background.js` (`POST` on `SEND_TO_VSCODE`)
+  - `chrome-extension/popup/popup.js` (`HEAD` connection check, 1000 ms timeout)
+  - `chrome-extension/sidebar/sidebar.js` (`HEAD` connection check, 800 ms timeout)
+
+  Keep `listenerUrl` present in `chrome-extension/config.js` and ensure the VS Code extension listener is running on port `10043`. If you change the listener port, also update `host_permissions` (`"http://localhost:10043/*"`) in `chrome-extension/manifest.json`.
+- **Confirm the extension loads without icon errors:** On `chrome://extensions/`, verify the extension card shows the myCPC icon with no red **Errors** button or missing-asset warnings (`chrome-extension/icons/` should contain `icon16.png`, `icon32.png`, `icon48.png`, and `icon128.png`).
+- **Confirm there are no service-worker errors:** Click the **Service worker** inspect link on the extension card and check the **Console** tab. If you see a failed import for `./config.js`, make sure you copied `chrome-extension/config.example.js` to `chrome-extension/config.js` and click the reload icon on the extension card.
+
 ### Production Build
 
 ```bash
